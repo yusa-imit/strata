@@ -153,7 +153,7 @@ test "validate: a wrong level, a leaf in an internal slot and a cycle are Corrup
             .level_down => try rewrite(&f, path.ids[0], node.offset_level, &.{1}),
             .child_root, .child_past_file, .child_zero => {
                 const raw: u32 = switch (kind) {
-                    .child_root => @intFromEnum(f.tree.root),
+                    .child_root => @backingInt(f.tree.root),
                     .child_past_file => f.pm.page_count,
                     else => 0,
                 };
@@ -178,7 +178,7 @@ test "validate: a child shared by two parents is Corrupted (and named by the vis
     const view = try internal.parse_internal(&buf, 1);
     const first = (try view.entry(0)).child;
     var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &bytes, @intFromEnum(first), .little);
+    std.mem.writeInt(u32, &bytes, @backingInt(first), .little);
     try rewrite(&f, low, try child_offset(&f, low, 1), &bytes); // Cell 1 now names cell 0's leaf.
     try expect_corrupted(&f);
 }
@@ -204,7 +204,7 @@ test "validate: a non-root leaf with no cells is Corrupted" {
     defer f.stop(testing.allocator);
 
     const path = try path_to(&f, "k00300");
-    const zeros = [_]u8{0} ** 480;
+    const zeros: [480]u8 = @splat(0);
     try rewrite(&f, path.leaf, node.offset_count, zeros[0..2]);
     try rewrite(&f, path.leaf, node.offset_slots, &zeros); // Slots and cells gone, next kept.
     try expect_corrupted(&f);

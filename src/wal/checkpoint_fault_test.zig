@@ -17,9 +17,9 @@ const Stage = checkpoint.Stage;
 const sizes_fault = [_]u32{ 512, 4096, 65536 };
 
 fn bit(stage: Stage) u32 {
-    assert(@intFromEnum(stage) < 32);
+    assert(@backingInt(stage) < 32);
     assert(sizes_fault.len == 3);
-    return @as(u32, 1) << @as(u5, @intCast(@intFromEnum(stage)));
+    return @as(u32, 1) << @as(u5, @intCast(@backingInt(stage)));
 }
 
 /// Warm: two edits, a first checkpoint (reclaims them), two more edits made durable, so a

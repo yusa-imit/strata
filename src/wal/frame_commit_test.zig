@@ -23,7 +23,7 @@ fn forge(out: []u8, lsn: Lsn, payload: []const u8) u32 {
     std.mem.writeInt(u32, out[0..4], @intCast(payload.len), .little);
     std.mem.writeInt(u32, out[4..8], 0, .little);
     std.mem.writeInt(u64, out[8..16], lsn, .little);
-    out[16] = @intFromEnum(f.Type.commit);
+    out[16] = @backingInt(f.Type.commit);
     assert(total <= out.len);
     @memcpy(out[f.frame_header_size..][0..payload.len], payload);
     std.mem.writeInt(u32, out[4..8], f.checksum(out[0..total], lsn), .little);
@@ -31,7 +31,7 @@ fn forge(out: []u8, lsn: Lsn, payload: []const u8) u32 {
 }
 
 test "commit frame: golden bytes decode and re-encode byte for byte" {
-    try testing.expectEqual(@as(u8, 4), @intFromEnum(f.Type.commit));
+    try testing.expectEqual(@as(u8, 4), @backingInt(f.Type.commit));
     const got = try f.decode(&golden_commit, 41);
     try testing.expectEqual(f.Type.commit, got.frame_type);
     try testing.expectEqual(@as(Lsn, 24), f.commit_first_lsn(got.payload));

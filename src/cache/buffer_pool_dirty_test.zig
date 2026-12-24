@@ -278,7 +278,7 @@ test "write-back: an illegal type byte is InvalidHeader and the frame stays dirt
             var guard = try pool.fetchForUpdate(testing.io, fx.id_of(1));
             defer guard.release();
 
-            guard.bytes_mut()[4] = @intFromEnum(header.Type.file_header); // Legal only at id 0.
+            guard.bytes_mut()[4] = @backingInt(header.Type.file_header); // Legal only at id 0.
         }
         try testing.expectError(error.InvalidHeader, pool.flushAll(testing.io));
         try testing.expectError(error.InvalidHeader, pool.fetch(testing.io, fx.id_of(2)));
@@ -288,7 +288,7 @@ test "write-back: an illegal type byte is InvalidHeader and the frame stays dirt
             var guard = try pool.fetchForUpdate(testing.io, fx.id_of(1));
             defer guard.release();
 
-            guard.bytes_mut()[4] = @intFromEnum(fx.consumer_type);
+            guard.bytes_mut()[4] = @backingInt(fx.consumer_type);
         }
         try pool.flushAll(testing.io);
         try expect_counts(&pool, 0, 1);

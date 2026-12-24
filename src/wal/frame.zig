@@ -100,11 +100,11 @@ fn put(comptime T: type, bytes: []u8, offset: u32, value: T) void {
 pub fn payload_valid(type_byte: u8, lsn: Lsn, payload: []const u8) bool {
     assert(payload.len <= payload_bytes_max);
     assert(lsn < lsn_limit);
-    const record: u8 = @intFromEnum(Type.record);
-    const page_image: u8 = @intFromEnum(Type.page_image);
-    const checkpoint: u8 = @intFromEnum(Type.checkpoint);
-    const commit: u8 = @intFromEnum(Type.commit);
-    const page_images: u8 = @intFromEnum(Type.page_images);
+    const record: u8 = @backingInt(Type.record);
+    const page_image: u8 = @backingInt(Type.page_image);
+    const checkpoint: u8 = @backingInt(Type.checkpoint);
+    const commit: u8 = @backingInt(Type.commit);
+    const page_images: u8 = @backingInt(Type.page_images);
     return switch (type_byte) {
         0 => false,
         record => true,
@@ -149,7 +149,7 @@ fn page_images_valid(payload: []const u8) bool {
         const page = payload[offset + page_id_size ..][0..page_size];
         if (!std.mem.eql(u8, page[0..page_header.magic.len], &page_header.magic)) return false;
         const page_type = page_header.peek(page).page_type;
-        if (!page_header.type_valid(@enumFromInt(id), @intFromEnum(page_type))) return false;
+        if (!page_header.type_valid(@fromBackingInt(id), @backingInt(page_type))) return false;
         id_previous = id;
         offset += @intCast(entry_size);
     }
@@ -232,11 +232,11 @@ pub fn seal(out: []u8, lsn: Lsn, frame_type: Type, payload_len: u32) u32 {
     assert(lsn < lsn_limit);
     const total: u32 = frame_header_size + payload_len;
     assert(out.len >= total);
-    assert(payload_valid(@intFromEnum(frame_type), lsn, out[frame_header_size..total]));
+    assert(payload_valid(@backingInt(frame_type), lsn, out[frame_header_size..total]));
     put(u32, out, offset_len, payload_len);
     put(u32, out, offset_crc, 0);
     put(u64, out, offset_lsn, lsn);
-    out[offset_type] = @intFromEnum(frame_type);
+    out[offset_type] = @backingInt(frame_type);
     const sum = checksum(out[0..total], lsn);
     put(u32, out, offset_crc, sum);
     assert(get(u32, out, offset_crc) == sum);
@@ -277,7 +277,7 @@ pub fn decode(image: []const u8, lsn_expected: Lsn) DecodeError!Frame {
     const payload = image[frame_header_size..total];
     const type_byte = image[offset_type];
     if (!payload_valid(type_byte, lsn_expected, payload)) return error.Corrupted;
-    return .{ .lsn = lsn_expected, .frame_type = @enumFromInt(type_byte), .payload = payload };
+    return .{ .lsn = lsn_expected, .frame_type = @fromBackingInt(type_byte), .payload = payload };
 }
 
 /// True iff steps 1 to 4 of `decode` pass: the bytes are exactly what some writer wrote at this

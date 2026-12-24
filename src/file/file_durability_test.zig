@@ -147,14 +147,14 @@ fn policy_slot(comptime policy: SyncPolicy) u8 {
         .fsync => 2,
         .full_fsync => 3,
     };
-    comptime assert(slot == @intFromEnum(policy)); // the frozen discriminants line up
+    comptime assert(slot == @backingInt(policy)); // the frozen discriminants line up
     comptime assert(slot < policies.len);
     return slot;
 }
 
 comptime {
     // A new variant fails here (length) and inside `policy_slot` (switch exhaustiveness).
-    assert(@typeInfo(SyncPolicy).@"enum".fields.len == policies.len);
+    assert(@typeInfo(SyncPolicy).@"enum".field_names.len == policies.len);
     for (policies) |policy| _ = policy_slot(policy);
 }
 

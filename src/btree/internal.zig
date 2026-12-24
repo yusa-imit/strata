@@ -80,7 +80,7 @@ pub const Internal = struct {
         const key = cell[key_varint.size..][0..key_len];
         const raw = std.mem.readInt(u32, cell[key_varint.size + key_len ..][0..4], .little);
         if (raw == 0) return error.Corrupted;
-        return .{ .key = key, .child = @enumFromInt(raw) };
+        return .{ .key = key, .child = @fromBackingInt(raw) };
     }
 
     /// Descent slot for `key`: the number of separators <= `key`, in `0 .. count`. Slot `count`
@@ -158,26 +158,26 @@ pub fn format_internal(page: []u8, id: Id, level: u8, right_child: Id, lsn: u64)
     assert(level >= 1 and level < node.height_limit);
     @memset(page, 0);
     page[node.offset_level] = level;
-    node.put32(page, node.offset_link, @intFromEnum(right_child));
+    node.put32(page, node.offset_link, @backingInt(right_child));
     header.encode(page, id, .{ .page_type = .btree_internal, .lsn = lsn });
     assert(page[node.offset_level] == level);
-    assert(node.get32(page, node.offset_link) == @intFromEnum(right_child));
+    assert(node.get32(page, node.offset_link) == @backingInt(right_child));
     assert(node.get16(page, node.offset_count) == 0 and page_size == page.len);
 }
 
 /// Sets the right-most child. Precondition: `page` is internal (type byte 17), `child != 0`.
 pub fn set_right_child(page: []u8, child: Id) void {
     _ = node.page_size_of(page);
-    assert(page[node.offset_type] == @intFromEnum(header.Type.btree_internal));
+    assert(page[node.offset_type] == @backingInt(header.Type.btree_internal));
     assert(child != .file_header);
-    node.put32(page, node.offset_link, @intFromEnum(child));
-    assert(node.get32(page, node.offset_link) == @intFromEnum(child));
+    node.put32(page, node.offset_link, @backingInt(child));
+    assert(node.get32(page, node.offset_link) == @backingInt(child));
 }
 
 /// O(1) parse of an internal page that allows `cell_count == 0` (a node under construction).
 pub fn parse_internal_raw(page: []const u8, level: u8) ParseError!Internal {
     const page_size = node.page_size_of(page);
-    if (page[node.offset_type] != @intFromEnum(header.Type.btree_internal)) return error.Corrupted;
+    if (page[node.offset_type] != @backingInt(header.Type.btree_internal)) return error.Corrupted;
     if (level < 1 or level >= node.height_limit) return error.Corrupted;
     if (page[node.offset_level] != level or page[node.offset_reserved] != 0) return error.Corrupted;
     const count = node.get16(page, node.offset_count);
@@ -195,7 +195,7 @@ pub fn parse_internal_raw(page: []const u8, level: u8) ParseError!Internal {
         .page = page,
         .count = @intCast(count),
         .level = level,
-        .right_child = @enumFromInt(link),
+        .right_child = @fromBackingInt(link),
         .lowest = lowest,
     };
 }
@@ -219,7 +219,7 @@ fn encode_cell(cell: []u8, key: []const u8, child: Id) void {
     };
     @memcpy(cell[at..][0..key.len], key);
     at += key_len;
-    std.mem.writeInt(u32, cell[at..][0..4], @intFromEnum(child), .little);
+    std.mem.writeInt(u32, cell[at..][0..4], @backingInt(child), .little);
     assert(at + child_size == cell.len);
 }
 
@@ -289,7 +289,7 @@ pub fn set_child(page: []u8, index: u16, child: Id) ParseError!void {
     assert(index < view.count);
     _ = try view.entry(index); // The cell is validated, so its last 4 bytes are the child.
     const end = header.header_size + view.cell_end(index);
-    std.mem.writeInt(u32, page[end - child_size ..][0..4], @intFromEnum(child), .little);
+    std.mem.writeInt(u32, page[end - child_size ..][0..4], @backingInt(child), .little);
     assert((try view.entry(index)).child == child);
 }
 

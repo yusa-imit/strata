@@ -295,7 +295,7 @@ test "frame: consumer types 128..255 carry opaque payloads like record" {
     for ([_]u8{ 128, 129, 200, 255 }) |type_byte| {
         const used = try raw_frame(testing.allocator, &out, 10, 10, type_byte, "abc");
         const frame = try f.decode(out[0..used], 10);
-        try testing.expectEqual(type_byte, @intFromEnum(frame.frame_type));
+        try testing.expectEqual(type_byte, @backingInt(frame.frame_type));
         try testing.expectEqualSlices(u8, "abc", frame.payload);
 
         var again: [64]u8 = undefined;

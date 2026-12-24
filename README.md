@@ -6,7 +6,7 @@ strata는 플랫폼 파일 I/O 추상화(fsync 정책, mmap, 락), 체크섬이 
 
 [![CI](https://github.com/yusa-imit/strata/workflows/CI/badge.svg)](https://github.com/yusa-imit/strata/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Zig](https://img.shields.io/badge/zig-0.16.x-orange.svg)](https://ziglang.org)
+[![Zig](https://img.shields.io/badge/zig-0.17.x-orange.svg)](https://ziglang.org)
 
 ---
 

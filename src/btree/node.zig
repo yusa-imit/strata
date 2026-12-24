@@ -187,7 +187,7 @@ fn parse_cell(page_size: u32, cell: []const u8) ParseError!Entry {
     if (in_cell) return .{ .key = key, .value = .{ .bytes = tail } };
     const head = std.mem.readInt(u32, tail[0..4], .little);
     if (head == 0) return error.Corrupted;
-    const spill: Overflow = .{ .head = @enumFromInt(head), .len = value_len };
+    const spill: Overflow = .{ .head = @fromBackingInt(head), .len = value_len };
     return .{ .key = key, .value = .{ .overflow = spill } };
 }
 
@@ -291,7 +291,7 @@ pub fn format_leaf(page: []u8, id: Id, next: ?Id, lsn: u64) void {
     const page_size = page_size_of(page);
     assert(id != .file_header);
     @memset(page, 0);
-    put32(page, offset_link, if (next) |link| @intFromEnum(link) else 0);
+    put32(page, offset_link, if (next) |link| @backingInt(link) else 0);
     header.encode(page, id, .{ .page_type = .btree_leaf, .lsn = lsn });
     assert(page_size == page.len);
 }
@@ -300,16 +300,16 @@ pub fn format_leaf(page: []u8, id: Id, next: ?Id, lsn: u64) void {
 pub fn seal(page: []u8, id: Id, lsn: u64) void {
     _ = page_size_of(page);
     const page_type = header.peek(page).page_type;
-    assert(@intFromEnum(page_type) >= @intFromEnum(header.Type.btree_leaf));
-    assert(@intFromEnum(page_type) <= @intFromEnum(header.Type.btree_overflow));
+    assert(@backingInt(page_type) >= @backingInt(header.Type.btree_leaf));
+    assert(@backingInt(page_type) <= @backingInt(header.Type.btree_overflow));
     header.encode(page, id, .{ .page_type = page_type, .lsn = lsn });
 }
 
 /// Sets a leaf's right-neighbour link. Precondition: `page` is a leaf (type byte 16).
 pub fn set_next(page: []u8, next: ?Id) void {
     _ = page_size_of(page);
-    assert(page[offset_type] == @intFromEnum(header.Type.btree_leaf));
-    const raw: u32 = if (next) |link| @intFromEnum(link) else 0;
+    assert(page[offset_type] == @backingInt(header.Type.btree_leaf));
+    const raw: u32 = if (next) |link| @backingInt(link) else 0;
     put32(page, offset_link, raw);
     assert(get32(page, offset_link) == raw);
 }
@@ -318,7 +318,7 @@ pub fn set_next(page: []u8, next: ?Id) void {
 /// against the lowest cell. The page's own id is not in its bytes: see `Leaf.check_link`.
 pub fn parse_leaf(page: []const u8) ParseError!Leaf {
     const page_size = page_size_of(page);
-    if (page[offset_type] != @intFromEnum(header.Type.btree_leaf)) return error.Corrupted;
+    if (page[offset_type] != @backingInt(header.Type.btree_leaf)) return error.Corrupted;
     if (page[offset_level] != 0 or page[offset_reserved] != 0) return error.Corrupted;
     const count = get16(page, offset_count);
     if (count > cell_count_max(page_size)) return error.Corrupted;
@@ -331,7 +331,7 @@ pub fn parse_leaf(page: []const u8) ParseError!Leaf {
     return .{
         .page = page,
         .count = @intCast(count),
-        .next = if (link == 0) null else @enumFromInt(link),
+        .next = if (link == 0) null else @fromBackingInt(link),
         .lowest = lowest,
     };
 }
@@ -375,7 +375,7 @@ fn encode_cell(cell: []u8, key: []const u8, value: Value) void {
     switch (value) {
         .bytes => |bytes| @memcpy(cell[at..][0..bytes.len], bytes),
         .overflow => |spill| {
-            std.mem.writeInt(u32, cell[at..][0..4], @intFromEnum(spill.head), .little);
+            std.mem.writeInt(u32, cell[at..][0..4], @backingInt(spill.head), .little);
         },
     }
     assert(at < cell.len or value_len == 0);

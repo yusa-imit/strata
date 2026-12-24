@@ -70,13 +70,13 @@ fn empty_page(page: []u8, id: Id) !void {
 
 fn dangling_next(page: []u8, id: Id) !void {
     assert(id != .file_header);
-    node.set_next(page, @enumFromInt(9000));
+    node.set_next(page, @fromBackingInt(9000));
     assert((try node.parse_leaf(page)).next != null);
 }
 
 fn dangling_right(page: []u8, id: Id) !void {
     assert(id != .file_header);
-    internal.set_right_child(page, @enumFromInt(9000));
+    internal.set_right_child(page, @fromBackingInt(9000));
     assert((try internal.parse_internal(page, page[node.offset_level])).right_child != id);
 }
 
@@ -321,7 +321,7 @@ fn left_sibling_case(bad: ?Id) !void {
 }
 
 test "cursor: a left sibling past the end of the file is Corrupted" {
-    try left_sibling_case(@enumFromInt(9000));
+    try left_sibling_case(@fromBackingInt(9000));
 }
 
 test "cursor: a left sibling that is its own parent is Corrupted" {

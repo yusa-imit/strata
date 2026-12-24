@@ -214,7 +214,7 @@ pub const BufferPool = struct {
     /// `PageManager.read`; ids that come from disk must be range-checked by the caller, since
     /// the checks here are asserts); the caller releases the guard exactly once.
     pub fn fetch(self: *BufferPool, io: Io, id: Id) FetchError!PageGuard {
-        assert(@intFromEnum(id) >= 1);
+        assert(@backingInt(id) >= 1);
         const pinned = try self.fetch_pinned(io, id, false);
         assert(!pinned.updatable);
         return pinned;
@@ -223,7 +223,7 @@ pub const BufferPool = struct {
     /// Like `fetch`, but the guard is writable: `bytes_mut`, `markDirty` and `set_lsn` mark the
     /// frame dirty. Fetching alone dirties nothing. Same errors and preconditions as `fetch`.
     pub fn fetchForUpdate(self: *BufferPool, io: Io, id: Id) FetchError!PageGuard {
-        assert(@intFromEnum(id) >= 1);
+        assert(@backingInt(id) >= 1);
         const pinned = try self.fetch_pinned(io, id, true);
         assert(pinned.updatable);
         return pinned;
@@ -239,7 +239,7 @@ pub const BufferPool = struct {
     /// guard on `id` is outstanding (a page being re-created has no readers). The pinned-hit
     /// check is a plain assert, so only ReleaseSafe and Debug catch a violation.
     pub fn fetchNew(self: *BufferPool, io: Io, id: Id) FetchNewError!PageGuard {
-        const raw = @intFromEnum(id);
+        const raw = @backingInt(id);
         assert(raw >= 1);
         assert(raw < self.pages.page_count);
         var pinned: PageGuard = undefined;
@@ -321,7 +321,7 @@ pub const BufferPool = struct {
     /// overwrite a freelist page). A page that is not resident is a no-op. Precondition: `id`
     /// is not pinned (a plain assert, like `discardAll`). Never does I/O, never fails.
     pub fn discard(self: *BufferPool, id: Id) void {
-        const raw = @intFromEnum(id);
+        const raw = @backingInt(id);
         assert(raw >= 1);
         assert(self.frames.len == self.frames_max);
         const index = self.table.get(raw) orelse return;
@@ -466,7 +466,7 @@ pub const BufferPool = struct {
     }
 
     fn fetch_pinned(self: *BufferPool, io: Io, id: Id, updatable: bool) FetchError!PageGuard {
-        const raw = @intFromEnum(id);
+        const raw = @backingInt(id);
         assert(raw >= 1);
         assert(raw < self.pages.page_count);
         if (self.table.get(raw)) |index| return self.pin_hit(index, updatable);
@@ -488,9 +488,9 @@ pub const BufferPool = struct {
         assert(frame.dirty);
         assert(frame.page_id != 0);
         const bytes = self.frame_bytes(index);
-        const page_id: Id = @enumFromInt(frame.page_id);
+        const page_id: Id = @fromBackingInt(frame.page_id);
         const sealed = header.peek(bytes);
-        if (!header.type_valid(page_id, @intFromEnum(sealed.page_type))) return error.InvalidHeader;
+        if (!header.type_valid(page_id, @backingInt(sealed.page_type))) return error.InvalidHeader;
 
         try self.pages.write(io, page_id, bytes, sealed);
         frame.dirty = false;

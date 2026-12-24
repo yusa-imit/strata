@@ -13,7 +13,7 @@ const header = @import("../page/header.zig");
 const fx = @import("../page/manager_fixtures.zig");
 const f = @import("frame.zig");
 
-const type_byte: u8 = @intFromEnum(f.Type.page_images);
+const type_byte: u8 = @backingInt(f.Type.page_images);
 const prefix_size: u32 = 8;
 const entry_id_size: u32 = 4;
 const lsn_test: f.Lsn = 100;
@@ -38,7 +38,7 @@ fn build(size: u32, ids: []const u32, page_type: header.Type) ![]u8 {
         const base = prefix_size + index * entry_size;
         std.mem.writeInt(u32, payload[base..][0..4], id, .little);
         const page = payload[base + entry_id_size ..][0..size];
-        header.encode(page, @enumFromInt(@max(id, 1)), .{ // Id 0 only forges the entry id.
+        header.encode(page, @fromBackingInt(@max(id, 1)), .{ // Id 0 only forges the entry id.
             .page_type = page_type,
             .lsn = 1,
         });
@@ -59,7 +59,7 @@ fn entry_at(size: u32, index: u32) usize {
 }
 
 test "page_images: the type byte is 16 and the first entries have the ADR layout" {
-    try testing.expectEqual(@as(u8, 16), @intFromEnum(f.Type.page_images));
+    try testing.expectEqual(@as(u8, 16), @backingInt(f.Type.page_images));
     const payload = try build(512, &.{ 1, 3 }, .btree_leaf);
     defer testing.allocator.free(payload);
 

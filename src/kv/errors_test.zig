@@ -21,11 +21,11 @@ test "errors: every subset is a subset of Error" {
         errors.BatchInitError,
         errors.CommitError,
     }) |Set| {
-        const info = @typeInfo(Set).error_set.?;
-        try testing.expect(info.len >= 1);
-        inline for (info) |variant| {
-            const widened: Error = @field(Error, variant.name);
-            try testing.expectEqualStrings(variant.name, @errorName(widened));
+        const names = @typeInfo(Set).error_set.error_names.?;
+        try testing.expect(names.len >= 1);
+        inline for (names) |name| {
+            const widened: Error = @field(Error, name);
+            try testing.expectEqualStrings(name, @errorName(widened));
         }
     }
 }

@@ -67,7 +67,7 @@ test "fetchNew: a grown id reads Unwritten but is pinned zeroed and dirty, at al
         try testing.expectEqual(@as(u32, 1), pool.dirty_count);
         stamp(&guard, 7);
         guard.release();
-        try expect_durable(&pool, @intFromEnum(id), 7);
+        try expect_durable(&pool, @backingInt(id), 7);
         pool.check_invariants();
     }
 }

@@ -18,7 +18,7 @@ const page_sizes = [_]u32{ 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 };
 fn id_of(raw: u32) Id {
     assert(raw > 0);
     assert(raw < 1 << 20);
-    return @enumFromInt(raw);
+    return @fromBackingInt(raw);
 }
 
 fn put16(page: []u8, offset: usize, value: u16) void {

@@ -406,8 +406,9 @@ test "cursor: a fetch failure propagates and leaves the cursor released" {
     try testing.expect(f.pool.frames_max <= guards.len);
     for (1..f.pm.page_count) |raw| {
         if (pinned == f.pool.frames_max) break;
-        if (@as(Id, @enumFromInt(raw)) == target) continue;
-        guards[pinned] = f.pool.fetch(testing.io, @enumFromInt(raw)) catch |err| switch (err) {
+        const id: Id = @fromBackingInt(@intCast(raw));
+        if (id == target) continue;
+        guards[pinned] = f.pool.fetch(testing.io, id) catch |err| switch (err) {
             error.Unwritten => continue, // A page allocated but never written.
             else => return err,
         };
@@ -444,9 +445,9 @@ test "cursor: release is idempotent and leaves no pin; an oversized seek key is 
     try testing.expectEqual(@as(u32, 0), f.pool.pinned_count());
     try testing.expect(c.current() == null);
 
-    const long_key = [_]u8{'k'} ** (node.key_len_cap + 1);
+    const long_key: [node.key_len_cap + 1]u8 = @splat('k');
     try testing.expectError(error.KeyTooLarge, c.seek(testing.io, &long_key));
-    const edge_key = [_]u8{'k'} ** (node.key_len_max(512) + 1);
+    const edge_key: [node.key_len_max(512) + 1]u8 = @splat('k');
     try testing.expectError(error.KeyTooLarge, c.seek(testing.io, &edge_key));
     try c.seek(testing.io, edge_key[0..node.key_len_max(512)]); // Allowed, past every key.
     try testing.expect(c.current() == null);
@@ -464,7 +465,7 @@ test "cursor: an oversized seek key from a positioned cursor drops the pin" {
 
     try expect_entry(try c.first(testing.io), 0);
     try testing.expectEqual(@as(u32, 1), f.pool.pinned_count());
-    const long_key = [_]u8{'k'} ** (node.key_len_max(512) + 1);
+    const long_key: [node.key_len_max(512) + 1]u8 = @splat('k');
     try testing.expectError(error.KeyTooLarge, c.seek(testing.io, &long_key));
     try testing.expect(c.current() == null);
     try testing.expectEqual(@as(u32, 0), f.pool.pinned_count());

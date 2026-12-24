@@ -113,16 +113,16 @@ pub fn checkFileLength(
 
 test "checkLineLength passes a line at exactly the 100 code point limit" {
     const gpa = std.testing.allocator;
-    const exactly_100 = "x" ** 100;
-    const findings = try checkLineLength(gpa, "src/a.zig", &.{exactly_100});
+    const exactly_100: [100]u8 = @splat('x');
+    const findings = try checkLineLength(gpa, "src/a.zig", &.{&exactly_100});
     defer scanner.freeFindings(gpa, findings);
     try std.testing.expectEqual(@as(usize, 0), findings.len);
 }
 
 test "checkLineLength fails a line one code point past the limit" {
     const gpa = std.testing.allocator;
-    const over_by_one = "x" ** 101;
-    const findings = try checkLineLength(gpa, "src/a.zig", &.{over_by_one});
+    const over_by_one: [101]u8 = @splat('x');
+    const findings = try checkLineLength(gpa, "src/a.zig", &.{&over_by_one});
     defer scanner.freeFindings(gpa, findings);
     try std.testing.expectEqual(@as(usize, 1), findings.len);
     try std.testing.expectEqualStrings("line-length", findings[0].rule);
@@ -133,7 +133,8 @@ test "checkLineLength counts Unicode code points, not encoded bytes" {
     const gpa = std.testing.allocator;
     // "é" is 2 bytes in UTF-8; 100 of them is 200 bytes but only 100 code
     // points, so this must pass despite being well over 100 bytes long.
-    const hundred_codepoints_two_hundred_bytes = "é" ** 100;
+    const hundred_codepoints: [100][2]u8 = @splat("é".*);
+    const hundred_codepoints_two_hundred_bytes: *const [200]u8 = @ptrCast(&hundred_codepoints);
     const findings = try checkLineLength(
         gpa,
         "src/a.zig",
@@ -154,9 +155,9 @@ test "checkLineLength passes an empty line" {
 test "checkLineLength reports one finding per long line at correct 1-indexed lines" {
     const gpa = std.testing.allocator;
     const short = "ok";
-    const long_a = "a" ** 150;
-    const long_b = "b" ** 200;
-    const findings = try checkLineLength(gpa, "src/a.zig", &.{ short, long_a, short, long_b });
+    const long_a: [150]u8 = @splat('a');
+    const long_b: [200]u8 = @splat('b');
+    const findings = try checkLineLength(gpa, "src/a.zig", &.{ short, &long_a, short, &long_b });
     defer scanner.freeFindings(gpa, findings);
     try std.testing.expectEqual(@as(usize, 2), findings.len);
     try std.testing.expectEqual(@as(usize, 2), findings[0].line);

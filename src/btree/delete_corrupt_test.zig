@@ -52,7 +52,8 @@ fn snapshot(f: *Fixture, gpa: Allocator) ![]u8 {
 
     @memset(out, 0);
     for (1..f.pm.page_count) |raw| {
-        fx.page_copy(f, @enumFromInt(raw), out[raw * size ..][0..size]) catch |err| switch (err) {
+        const id: Id = @fromBackingInt(@intCast(raw));
+        fx.page_copy(f, id, out[raw * size ..][0..size]) catch |err| switch (err) {
             error.Unwritten => continue,
             else => return err,
         };
@@ -112,8 +113,8 @@ fn empty_page(page: []u8, id: Id) !void {
 
 fn link_to_seven(page: []u8, id: Id) !void {
     assert(id != .file_header);
-    node.set_next(page, @enumFromInt(7));
-    assert((try node.parse_leaf(page)).next.? == @as(Id, @enumFromInt(7)));
+    node.set_next(page, @fromBackingInt(7));
+    assert((try node.parse_leaf(page)).next.? == @as(Id, @fromBackingInt(7)));
 }
 
 fn rekey_below(page: []u8, id: Id) !void {
@@ -185,7 +186,7 @@ fn sibling_case(bad: ?Id) !void {
 }
 
 test "delete: a sibling id past the end of the file is Corrupted, nothing changes" {
-    try sibling_case(@enumFromInt(9000));
+    try sibling_case(@fromBackingInt(9000));
 }
 
 test "delete: a sibling that is the node itself is Corrupted, nothing changes" {

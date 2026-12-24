@@ -154,7 +154,7 @@ test "overflow fail: a split that fails after the chain was written keeps the ch
     try testing.expectError(error.NoSpaceLeft, put);
     try testing.expectEqual(@as(u32, 3), f.tree.frees_len);
     for (f.tree.frees_pending[0..3], 0..) |id, i| {
-        try testing.expectEqual(@as(u32, 2) + @as(u32, @intCast(i)), @intFromEnum(id));
+        try testing.expectEqual(@as(u32, 2) + @as(u32, @intCast(i)), @backingInt(id));
     }
     var root_after: [page_size]u8 = undefined;
     try fx.page_copy(&f, f.tree.root, &root_after);
@@ -173,8 +173,8 @@ test "overflow fail: a chain write that fails half way accounts the pages it got
     const put = f.tree.insert(testing.io, "k00001", fill_value(&buf, 1));
     try testing.expectError(error.NoSpaceLeft, put);
     try testing.expectEqual(@as(u32, 2), f.tree.frees_len);
-    try testing.expectEqual(@as(u32, 2), @intFromEnum(f.tree.frees_pending[0]));
-    try testing.expectEqual(@as(u32, 3), @intFromEnum(f.tree.frees_pending[1]));
+    try testing.expectEqual(@as(u32, 2), @backingInt(f.tree.frees_pending[0]));
+    try testing.expectEqual(@as(u32, 3), @backingInt(f.tree.frees_pending[1]));
     try testing.expectEqual(@as(u32, 4), f.pm.page_count);
     try testing.expectEqual(@as(u32, 2), try f.tree.release_frees(testing.io));
     try testing.expectEqual(@as(u32, 0), f.tree.frees_len);
@@ -217,13 +217,14 @@ test "overflow fail: a nonzero byte after the data of a chain page is Corrupted 
     try f.tree.insert(testing.io, "k00001", fill_value(&buf, 1));
     try f.tree.validate(testing.io, testing.allocator);
     {
-        var pinned = try f.pool.fetchForUpdate(testing.io, @enumFromInt(5)); // The short last page.
+        // The short last page.
+        var pinned = try f.pool.fetchForUpdate(testing.io, @fromBackingInt(5));
         defer pinned.release();
 
         const page = pinned.bytes_mut();
         assert(node.get32(page, 28) == 1);
         page[page_size - 1] = 1;
-        header.encode(page, @enumFromInt(5), .{ .page_type = .btree_overflow, .lsn = 0 });
+        header.encode(page, @fromBackingInt(5), .{ .page_type = .btree_overflow, .lsn = 0 });
     }
     const validated = f.tree.validate(testing.io, testing.allocator);
     try testing.expectError(error.Corrupted, validated);

@@ -437,7 +437,7 @@ test "fault_io: open, sync, setLength, length, lock and close really work throug
     const again = try File.open(io, tmp.dir, "fwd.bin", .{}); // dirOpenFile
     defer again.close(io);
     try testing.expectEqual(@as(u64, 16), try again.length(io));
-    try expect_contents(again, &([_]u8{0} ** 16)); // the real file, seen via the inner Io
+    try expect_contents(again, &@as([16]u8, @splat(0))); // the real file, seen via the inner Io
     try testing.expectEqual(@as(u32, 0), fio.write_calls); // none of the above is a transfer
     try testing.expectEqual(@as(u32, 0), fio.read_calls);
     fio.check_invariants();

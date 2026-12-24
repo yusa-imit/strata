@@ -301,7 +301,7 @@ test "recover: a sealed page 1 of another type is Corrupted" {
             .sync_policy = .none,
         });
         var page: [512]u8 = @splat(0);
-        try pm.write(testing.io, @enumFromInt(1), &page, .{ .page_type = page_type, .lsn = 0 });
+        try pm.write(testing.io, @fromBackingInt(1), &page, .{ .page_type = page_type, .lsn = 0 });
         try pm.sync(testing.io);
         pm.close(testing.io);
         try testing.expectError(error.Corrupted, open_named(&tmp, fx.sub_path, options));

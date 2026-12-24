@@ -38,8 +38,8 @@ fn walk(f: *Fixture, live: ?[]bool) !Shape {
         len -= 1;
         const id = stack[len];
         if (live) |marks| {
-            try testing.expect(!marks[@intFromEnum(id)]); // Reached twice: shared page.
-            marks[@intFromEnum(id)] = true;
+            try testing.expect(!marks[@backingInt(id)]); // Reached twice: shared page.
+            marks[@backingInt(id)] = true;
         }
         var guard = try f.pool.fetch(testing.io, id);
         defer guard.release();
@@ -47,7 +47,7 @@ fn walk(f: *Fixture, live: ?[]bool) !Shape {
         const page = guard.bytes();
         shape.pages += 1;
         if (id == f.tree.root) shape.height = @as(u32, page[node.offset_level]) + 1;
-        if (page[node.offset_type] == @intFromEnum(header.Type.btree_leaf)) {
+        if (page[node.offset_type] == @backingInt(header.Type.btree_leaf)) {
             shape.leaves += 1;
             continue;
         }
@@ -73,7 +73,8 @@ fn snapshot(f: *Fixture, gpa: Allocator) ![]u8 {
 
     @memset(out, 0);
     for (1..f.pm.page_count) |raw| {
-        var guard = f.pool.fetch(testing.io, @enumFromInt(raw)) catch |err| switch (err) {
+        const id: Id = @fromBackingInt(@intCast(raw));
+        var guard = f.pool.fetch(testing.io, id) catch |err| switch (err) {
             error.Unwritten => continue,
             else => return err,
         };
@@ -107,9 +108,9 @@ fn account(f: *Fixture, gpa: Allocator) !void {
     f.pool.discardAll();
     for (0..count) |_| {
         const id = try f.pm.allocate(testing.io);
-        if (@intFromEnum(id) >= count) break;
-        try testing.expect(!seen[@intFromEnum(id)]); // Live or freed twice.
-        seen[@intFromEnum(id)] = true;
+        if (@backingInt(id) >= count) break;
+        try testing.expect(!seen[@backingInt(id)]); // Live or freed twice.
+        seen[@backingInt(id)] = true;
     }
     for (seen) |mark| try testing.expect(mark); // A false entry is a leaked page.
 }
@@ -192,7 +193,8 @@ test "delete: absent keys and an empty tree return false and change nothing" {
 
     try testing.expectEqualSlices(u8, before, after);
     try testing.expectEqual(@as(u32, 0), f.tree.frees_len);
-    try testing.expectError(error.KeyTooLarge, f.tree.delete(testing.io, "k" ** 200));
+    const long_key: [200]u8 = @splat('k');
+    try testing.expectError(error.KeyTooLarge, f.tree.delete(testing.io, &long_key));
 }
 
 fn leftmost_count(f: *Fixture) !u16 {
@@ -359,7 +361,8 @@ fn snapshot_of(pool: *buffer_pool.BufferPool, page_count: u32) ![]u8 {
 
     @memset(out, 0);
     for (1..page_count) |raw| {
-        var guard = pool.fetch(testing.io, @enumFromInt(raw)) catch |err| switch (err) {
+        const id: Id = @fromBackingInt(@intCast(raw));
+        var guard = pool.fetch(testing.io, id) catch |err| switch (err) {
             error.Unwritten => continue,
             else => return err,
         };

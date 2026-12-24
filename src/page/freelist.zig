@@ -68,7 +68,7 @@ fn put(page: []u8, offset: u32, value: u32) void {
 
 fn raw_of(id: ?Id) u32 {
     if (id) |present| assert(present != .file_header); // Page 0 is never a link target.
-    return if (id) |present| @intFromEnum(present) else 0;
+    return if (id) |present| @backingInt(present) else 0;
 }
 
 fn slot_offset(slot_index: u32) u32 {
@@ -87,7 +87,7 @@ fn capacity_of(page: []const u8) u32 {
 /// page size; `id` is not page 0; `next` is not `id`.
 pub fn format_trunk(page: []u8, id: Id, next: ?Id, lsn: u64) void {
     assert(id != .file_header);
-    assert(raw_of(next) != @intFromEnum(id));
+    assert(raw_of(next) != @backingInt(id));
     @memset(page, 0);
     put(page, offset_next, raw_of(next));
     header.encode(page, id, .{ .page_type = .free_trunk, .lsn = lsn });
@@ -105,25 +105,25 @@ pub fn decode_trunk(page: []const u8, id: Id) DecodeError!Trunk {
     const decoded = try header.decode(page, id);
     if (decoded.page_type != .free_trunk) return error.Corrupted;
     const next_raw = get(page, offset_next);
-    if (next_raw == @intFromEnum(id)) return error.Corrupted;
+    if (next_raw == @backingInt(id)) return error.Corrupted;
     const count = get(page, offset_count);
     const capacity = capacity_of(page);
     if (count > capacity) return error.Corrupted;
     for (0..count) |slot_index| {
         const entry = get(page, slot_offset(@intCast(slot_index)));
         if (entry == 0) return error.Corrupted;
-        if (entry == @intFromEnum(id)) return error.Corrupted; // A trunk cannot list itself.
+        if (entry == @backingInt(id)) return error.Corrupted; // A trunk cannot list itself.
     }
     if (!std.mem.allEqual(u8, page[slot_offset(count)..], 0)) return error.Corrupted;
     assert(count <= capacity);
-    return .{ .next = if (next_raw == 0) null else @enumFromInt(next_raw), .count = count };
+    return .{ .next = if (next_raw == 0) null else @fromBackingInt(next_raw), .count = count };
 }
 
 /// True when live slot `ids[0..count]` already names `freed`. Used only inside assertions.
 fn contains(page: []const u8, count: u32, freed: Id) bool {
     assert(count <= capacity_of(page));
     for (0..count) |slot_index| {
-        if (get(page, slot_offset(@intCast(slot_index))) == @intFromEnum(freed)) return true;
+        if (get(page, slot_offset(@intCast(slot_index))) == @backingInt(freed)) return true;
     }
     return false;
 }
@@ -161,7 +161,7 @@ pub fn free(
         format_trunk(freed_page, freed, head_id, lsn);
         return .{ .head = freed, .written = .freed_page };
     }
-    put(page, slot_offset(trunk.count), @intFromEnum(freed));
+    put(page, slot_offset(trunk.count), @backingInt(freed));
     put(page, offset_count, trunk.count + 1);
     const stamp_push = @max(lsn, header.peek(page).lsn); // Never lower a stamped trunk.
     header.encode(page, head_id, .{ .page_type = .free_trunk, .lsn = stamp_push });
@@ -184,7 +184,7 @@ pub fn allocate(head: ?Id, head_page: ?[]u8, lsn: u64) DecodeError!Allocation {
     assert(trunk.count <= capacity_of(page));
     if (trunk.count == 0) return .{ .id = head_id, .head = trunk.next, .head_dirty = false };
     const last_slot = slot_offset(trunk.count - 1);
-    const popped: Id = @enumFromInt(get(page, last_slot));
+    const popped: Id = @fromBackingInt(get(page, last_slot));
     assert(popped != .file_header);
     put(page, last_slot, 0);
     put(page, offset_count, trunk.count - 1);

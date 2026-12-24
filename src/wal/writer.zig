@@ -375,7 +375,7 @@ pub const Writer = struct {
         }
         assert(gathered == payload_len);
         const payload = self.buf[frame.frame_header_size..total];
-        if (!frame.payload_valid(@intFromEnum(frame_type), self.next_lsn, payload)) {
+        if (!frame.payload_valid(@backingInt(frame_type), self.next_lsn, payload)) {
             return error.InvalidFrame;
         }
         if (self.next_lsn + total >= frame.lsn_limit) return error.LsnExhausted;

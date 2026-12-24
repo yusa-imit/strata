@@ -189,7 +189,7 @@ pub fn image_payload(
     const page = payload[payload_id_size..];
     @memset(page, 0);
     fixtures.pattern(page[header.header_size..], seed);
-    header.encode(page, @enumFromInt(id), .{ .page_type = page_type, .lsn = 1 });
+    header.encode(page, @fromBackingInt(id), .{ .page_type = page_type, .lsn = 1 });
     header.poke_lsn(page, lsn_in_image); // The checksum is now stale.
     assert(payload.len == payload_id_size + size);
     return payload;
@@ -245,7 +245,7 @@ pub fn images_payload(size: u32, specs: []const Spec) ![]u8 {
         std.mem.writeInt(u32, payload[base..][0..4], spec.id, .little);
         const page = payload[base + payload_id_size ..][0..size];
         fixtures.pattern(page[header.header_size..], spec.seed);
-        header.encode(page, @enumFromInt(@max(spec.id, 1)), .{
+        header.encode(page, @fromBackingInt(@max(spec.id, 1)), .{
             .page_type = consumer_type,
             .lsn = 1,
         });

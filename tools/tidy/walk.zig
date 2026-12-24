@@ -1,4 +1,4 @@
-//! Filesystem glue (`std.Io.Dir`, Zig 0.16.0): the bounded, non-recursive directory walk that
+//! Filesystem glue (`std.Io.Dir`, Zig 0.17.1): the bounded, non-recursive directory walk that
 //! collects every `.zig` file under the scan roots. A `queue` of relative directory paths
 //! stands in for the explicit bounded stack Tiger Style requires in place of recursion
 //! (`dir_queue_max`). Every returned path is allocated with the caller's `gpa`; the caller

@@ -112,7 +112,7 @@ pub const PageRedo = struct {
     fn redo_image(self: *PageRedo, io: Io, image: Image, lsn: frame.Lsn) recovery.ApplyError!void {
         assert(self.buf.len == self.pm.page_size);
         assert(lsn >= frame.lsn_first);
-        const id_raw: u32 = @intFromEnum(image.id);
+        const id_raw: u32 = @backingInt(image.id);
         if (id_raw >= self.pm.page_count) { // Only a page the file lacks meets the limit.
             const count = std.math.add(u32, id_raw, 1) catch return error.Failed;
             self.pm.ensure_page_count(io, count) catch return error.Failed;
@@ -157,7 +157,7 @@ pub const PageRedo = struct {
     fn parse_images(self: *const PageRedo, f: frame.Frame) recovery.ApplyError!u32 {
         assert(self.buf.len == self.pm.page_size);
         assert(f.payload.len <= frame.payload_bytes_max);
-        const type_byte: u8 = @intFromEnum(frame.Type.page_images);
+        const type_byte: u8 = @backingInt(frame.Type.page_images);
         if (!frame.payload_valid(type_byte, f.lsn, f.payload)) return error.Corrupted;
         const page_size = std.mem.readInt(u32, f.payload[4..8], .little);
         if (page_size != self.pm.page_size) return error.Corrupted;
@@ -176,9 +176,9 @@ pub const PageRedo = struct {
         const bytes = payload[payload_id_size..];
         if (bytes.len != self.pm.page_size) return error.Corrupted;
         if (!std.mem.eql(u8, bytes[0..header.magic.len], &header.magic)) return error.Corrupted;
-        const id: header.Id = @enumFromInt(id_raw);
+        const id: header.Id = @fromBackingInt(id_raw);
         const peeked = header.peek(bytes); // Unverified: the checksum may be stale.
-        if (!header.type_valid(id, @intFromEnum(peeked.page_type))) return error.Corrupted;
+        if (!header.type_valid(id, @backingInt(peeked.page_type))) return error.Corrupted;
         return .{ .id = id, .page_type = peeked.page_type, .bytes = bytes };
     }
 
@@ -189,8 +189,8 @@ pub const PageRedo = struct {
         id: header.Id,
         lsn: frame.Lsn,
     ) recovery.ApplyError!bool {
-        assert(@intFromEnum(id) >= 1);
-        assert(@intFromEnum(id) < self.pm.page_count);
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.pm.page_count);
         const page_header = self.pm.read(io, id, self.buf) catch |err| switch (err) {
             error.TornWrite,
             error.Unwritten,

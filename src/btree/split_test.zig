@@ -23,7 +23,7 @@ const Item = struct { key: []const u8, value: []const u8, child: u32 };
 fn id_of(raw: u32) Id {
     assert(raw > 0);
     assert(raw < 1 << 20);
-    return @enumFromInt(raw);
+    return @fromBackingInt(raw);
 }
 
 fn varint_size(len: usize) u32 {

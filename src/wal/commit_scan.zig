@@ -69,7 +69,7 @@ pub const CommitScan = struct {
     fn on_commit(self: *CommitScan, f: frame.Frame) recovery.ApplyError!void {
         assert(f.frame_type == .commit);
         assert(self.group_start >= frame.lsn_first);
-        if (!frame.payload_valid(@intFromEnum(f.frame_type), f.lsn, f.payload)) {
+        if (!frame.payload_valid(@backingInt(f.frame_type), f.lsn, f.payload)) {
             return error.Corrupted;
         }
         if (frame.commit_first_lsn(f.payload) != self.group_start) return error.Corrupted;

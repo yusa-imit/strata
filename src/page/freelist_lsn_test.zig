@@ -12,8 +12,8 @@ const freelist = @import("freelist.zig");
 const PageManager = @import("manager.zig").PageManager;
 
 fn lsn_of(pm: *PageManager, id: header.Id) !u64 {
-    assert(@intFromEnum(id) >= 1);
-    assert(@intFromEnum(id) < pm.page_count);
+    assert(@backingInt(id) >= 1);
+    assert(@backingInt(id) < pm.page_count);
     const buf = try testing.allocator.alloc(u8, pm.page_size);
     defer testing.allocator.free(buf);
 

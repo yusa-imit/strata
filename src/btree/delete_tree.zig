@@ -224,7 +224,7 @@ fn plan_level(d: *Del, io: Io, j: u32) DeleteError!bool {
     const sib_left = slot == parent.count;
     const pair: u16 = if (sib_left) slot - 1 else slot;
     const sib_id = try parent.child_at(if (sib_left) slot - 1 else slot + 1);
-    if (@intFromEnum(sib_id) >= d.pool.pages.page_count or sib_id == d.id_at(j)) {
+    if (@backingInt(sib_id) >= d.pool.pages.page_count or sib_id == d.id_at(j)) {
         return error.Corrupted;
     }
     d.sibs.push(try d.pool.fetchForUpdate(io, sib_id));
@@ -605,6 +605,6 @@ fn apply_collapse(d: *Del) DeleteError!void {
     const lsn = header.peek(root.bytes()).lsn;
     const page = root.bytes_mut();
     @memcpy(page, child.bytes());
-    if (page[node.offset_type] == @intFromEnum(header.Type.btree_leaf)) node.set_next(page, null);
+    if (page[node.offset_type] == @backingInt(header.Type.btree_leaf)) node.set_next(page, null);
     node.seal(page, root_id, lsn);
 }

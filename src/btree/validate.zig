@@ -98,7 +98,7 @@ pub fn run(pool: *BufferPool, io: Io, root: Id, visited: ?[]u8) CheckError!void 
     w.have_prev = false;
     w.prev_next = null;
     w.pending.set_none();
-    if (@intFromEnum(root) >= pool.pages.page_count) return error.Corrupted;
+    if (@backingInt(root) >= pool.pages.page_count) return error.Corrupted;
     try visit(&w, io, root, null);
     var finished = false;
     var step: u64 = 0;
@@ -134,7 +134,7 @@ fn child_step(w: *Walk, io: Io, frame: *Frame) CheckError!Child {
     if (view.count != frame.count) return error.Corrupted;
     const index: u16 = @intCast(frame.next_child);
     const child = try view.child_at(index);
-    if (child == frame.id or @intFromEnum(child) >= w.pool.pages.page_count) {
+    if (child == frame.id or @backingInt(child) >= w.pool.pages.page_count) {
         return error.Corrupted;
     }
     w.pending.set_none();
@@ -157,9 +157,9 @@ fn child_step(w: *Walk, io: Io, frame: *Frame) CheckError!Child {
 /// Checks node `id` and either consumes a leaf or pushes an internal node's frame.
 fn visit(w: *Walk, io: Io, id: Id, level_want: ?u8) CheckError!void {
     assert(id != .file_header);
-    assert(@intFromEnum(id) < w.pool.pages.page_count);
+    assert(@backingInt(id) < w.pool.pages.page_count);
     if (w.visited) |bits| {
-        const raw = @intFromEnum(id);
+        const raw = @backingInt(id);
         const mask = @as(u8, 1) << @intCast(raw % 8);
         if (bits[@divFloor(raw, 8)] & mask != 0) return error.Corrupted; // Reached twice.
         bits[@divFloor(raw, 8)] |= mask;
@@ -168,7 +168,7 @@ fn visit(w: *Walk, io: Io, id: Id, level_want: ?u8) CheckError!void {
     defer pinned.release();
 
     const page = pinned.bytes();
-    if (page[node.offset_type] == @intFromEnum(header.Type.btree_leaf)) {
+    if (page[node.offset_type] == @backingInt(header.Type.btree_leaf)) {
         return visit_leaf(w, io, id, page, level_want);
     }
     const level = page[node.offset_level];

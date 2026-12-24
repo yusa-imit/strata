@@ -74,7 +74,7 @@ fn page_lsn(t: *Tree, id: Id) !u64 {
 fn expect_not_dirty(pool: *BufferPool, id: Id) !void {
     assert(id != .file_header);
     assert(pool.frames.len == pool.frames_max);
-    const index = pool.table.get(@intFromEnum(id)) orelse return; // Not resident: fine.
+    const index = pool.table.get(@backingInt(id)) orelse return; // Not resident: fine.
     try testing.expect(!pool.frames[index].dirty);
 }
 
@@ -209,7 +209,7 @@ test "the page a delete unlinks is not in its frame" {
         try testing.expectEqual(last_lsn, env.tree.frees_lsn);
         for (env.tree.frees_pending[pending..env.tree.frees_len]) |id| {
             try expect_not_dirty(&env.pool, id); // Else eviction could write it too early.
-            if (env.pool.table.get(@intFromEnum(id)) == null) continue; // Dropped: fine.
+            if (env.pool.table.get(@backingInt(id)) == null) continue; // Dropped: fine.
             try testing.expect(try page_lsn(&env.tree, id) < last_lsn); // Never stamped.
         }
         try testing.expect(try page_lsn(&env.tree, env.tree.root) <= last_lsn);
@@ -396,7 +396,7 @@ test "replay onto the live page file keeps the trunks that release_frees stamped
 fn id_less(_: void, a: Id, b: Id) bool {
     assert(a != .file_header);
     assert(b != .file_header);
-    return @intFromEnum(a) < @intFromEnum(b);
+    return @backingInt(a) < @backingInt(b);
 }
 
 /// Allocating `want.len` times returns exactly the ids in `want` (any order, each once), then
@@ -412,7 +412,7 @@ fn expect_exact_reuse(env: *Env, want: []Id) !void {
     try testing.expect(env.pm.freelist_head == null);
     const pages = env.pm.page_count;
     const grown = try env.pm.allocate(testing.io);
-    try testing.expectEqual(pages, @intFromEnum(grown));
+    try testing.expectEqual(pages, @backingInt(grown));
 }
 
 test "a failed free keeps the ids queued and the retry frees each exactly once" {

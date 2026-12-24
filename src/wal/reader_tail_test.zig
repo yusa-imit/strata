@@ -316,7 +316,7 @@ test "reader: consumer frame types come back as they were written" {
 
     try fx.expect_record(&rd, 1, pa);
     const got = (try rd.next(testing.io)).?;
-    try testing.expectEqual(@as(u8, 200), @intFromEnum(got.frame_type));
+    try testing.expectEqual(@as(u8, 200), @backingInt(got.frame_type));
     try testing.expectEqualSlices(u8, "mine", got.payload);
     try fx.expect_eof(&rd);
 }

@@ -383,7 +383,7 @@ test "db: a root page that is not a tree node is Corrupted" {
     var pages = try sub.openFile(testing.io, "pages.db", .{ .mode = .read_write });
     defer pages.close(testing.io);
 
-    const zeros = [_]u8{0} ** 512;
+    const zeros: [512]u8 = @splat(0);
     try pages.writePositionalAll(testing.io, &zeros, 512); // Page 1 becomes `Unwritten`.
     try testing.expectError(error.Corrupted, open_in(&tmp, fx.options(512, .none)));
 }

@@ -67,7 +67,7 @@ pub const PageGuard = struct {
         assert(!self.released);
         const raw = self.pool.frames[self.frame_index].page_id;
         assert(raw >= 1);
-        return @enumFromInt(raw);
+        return @fromBackingInt(raw);
     }
 
     /// Drops this pin; the frame becomes evictable once its last pin is gone, and a dirty
