@@ -7,8 +7,8 @@
 //! holds. The choice is made at compile time from the target CPU (`-Dcpu=`); there is no runtime
 //! cpuid probe, so a baseline-CPU build of either architecture runs the software path.
 //!
-//! Invariants: `checksum(b)` equals `std.hash.crc.Crc32Iscsi.hash(b)`; the software and hardware
-//! paths agree for every input; `Hasher` fed any split of `b` yields `checksum(b)`.
+//! Invariants: `checksum(b)` equals `std.hash.crc.@"CRC-32/ISCSI".hash(b)`; the software and
+//! hardware paths agree for every input; `Hasher` fed any split of `b` yields `checksum(b)`.
 //! Sketch: software is one table lookup per byte (1 KiB table, 16 cache lines); hardware folds
 //! 8 bytes per instruction, latency-bound (~3 cycles each) by the serial dependency chain.
 //! No allocation, no `io`, no errors: every byte string has a checksum.
@@ -162,7 +162,7 @@ fn instruction(comptime T: type, crc: u32, value: T) u32 {
     }
 }
 
-const reference = std.hash.crc.Crc32Iscsi;
+const reference = std.hash.crc.@"CRC-32/ISCSI";
 
 test "crc32c: RFC 3720 B.4 vectors" {
     const zeros: [32]u8 = @splat(0x00);

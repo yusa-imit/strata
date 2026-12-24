@@ -30,7 +30,7 @@ const PageManager = strata.page.manager.PageManager;
 pub const name_len_max: u32 = 64;
 
 /// Page type byte of the benchmark pages: 128..255 belong to consumers (page `header`).
-const page_type_bench: header.Type = @enumFromInt(130);
+const page_type_bench: header.Type = @fromBackingInt(130);
 
 pub const Options = struct {
     /// A power of two in `[header.page_size_min, header.page_size_max]`.
@@ -69,7 +69,7 @@ pub fn payload_byte(raw: u32) u8 {
 fn id_of(raw: u32) Id {
     assert(raw >= 1);
     assert(raw < std.math.maxInt(u32));
-    return @enumFromInt(raw);
+    return @fromBackingInt(raw);
 }
 
 /// Creates `sub_path` in `dir`, fills it with `options.miss_page_count` pages, opens both pools

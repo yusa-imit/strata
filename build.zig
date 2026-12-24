@@ -3,7 +3,7 @@
 //! Steps:
 //!   zig build            - build library + CLI
 //!   zig build test       - run all unit tests and the tidy checks
-//!   zig build bench      - run benchmarks (ReleaseFast recommended)
+//!   zig build bench      - run benchmarks (always built with `.fast`)
 //!   zig build docs       - generate API docs into zig-out/docs
 //!
 //! Allocation: the build graph allocates only through the build runner's arena. No strata
@@ -40,7 +40,7 @@ fn addCliExecutable(
     b: *std.Build,
     mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = "strata",
@@ -62,7 +62,7 @@ fn addRunStep(b: *std.Build, exe: *std.Build.Step.Compile) void {
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
 }
 
 fn addTestStep(
@@ -95,18 +95,19 @@ fn addTidyStep(b: *std.Build, test_step: *std.Build.Step) void {
         .root_module = tidy_module,
     });
     const run_tidy = b.addRunArtifact(tidy);
-    run_tidy.addArgs(&.{
-        "--root",     b.pathFromRoot("."),
-        "--baseline", b.pathFromRoot("tools/tidy_baseline.txt"),
-    });
+    // Absolute, because tidy resolves `--baseline` against `--root`, not against its own cwd.
+    run_tidy.addArg("--root");
+    run_tidy.addDirectoryArg2(b.path("."), .{ .make_absolute = true });
+    run_tidy.addArg("--baseline");
+    run_tidy.addFileArg2(b.path("tools/tidy_baseline.txt"), .{ .make_absolute = true });
     test_step.dependOn(&run_tidy.step);
 
     const tidy_step = b.step("tidy", "Run the tidy lint on its own");
     tidy_step.dependOn(&run_tidy.step);
 }
 
-/// The ReleaseFast bench executable is compiled (not run) by `zig build test`, so `main` cannot
-/// drift from std; the harness is also built as a Debug test binary, which checks its kernels
+/// The `.fast` bench executable is compiled (not run) by `zig build test`, so `main` cannot
+/// drift from std; the harness is also built as a debug test binary, which checks its kernels
 /// and report formatting without timing anything.
 fn addBenchStep(
     b: *std.Build,
@@ -119,7 +120,7 @@ fn addBenchStep(
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/main.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "strata", .module = mod },
             },
@@ -137,7 +138,7 @@ fn addBenchStep(
     test_step.dependOn(&b.addRunArtifact(bench_tests).step);
     test_step.dependOn(&bench.step);
     const run_bench = b.addRunArtifact(bench);
-    if (b.args) |args| run_bench.addArgs(args);
+    run_bench.addPassthruArgs();
     const bench_step = b.step("bench", "Run benchmarks");
     bench_step.dependOn(&run_bench.step);
 }

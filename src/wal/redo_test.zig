@@ -78,18 +78,18 @@ test "redo: a stale image header is re-stamped with the frame lsn and keeps its 
         try env.init(size, 3);
         defer env.deinit();
 
-        const kind: header.Type = @enumFromInt(200);
+        const kind: header.Type = @fromBackingInt(200);
         const payload = try rx.image_payload(size, 2, 9, kind, rx.stale_lsn);
         defer testing.allocator.free(payload);
 
         // The image's own checksum does not verify: redo must not need it to.
         const raw = payload[4..];
-        try testing.expectError(error.ChecksumMismatch, header.decode(raw, @enumFromInt(2)));
+        try testing.expectError(error.ChecksumMismatch, header.decode(raw, @fromBackingInt(2)));
         try env.apply_with(testing.io, .page_image, 77, payload);
         const buf = try testing.allocator.alloc(u8, size);
         defer testing.allocator.free(buf);
 
-        const got = try env.pm.read(testing.io, @enumFromInt(2), buf);
+        const got = try env.pm.read(testing.io, @fromBackingInt(2), buf);
         try testing.expectEqual(kind, got.page_type);
         try testing.expectEqual(@as(u64, 77), got.lsn);
         try testing.expectEqualSlices(u8, raw[header.header_size..], buf[header.header_size..]);
@@ -123,7 +123,7 @@ test "redo: other frame types are ignored and touch nothing" {
     const redo_lsn: [8]u8 = .{ 5, 0, 0, 0, 0, 0, 0, 0 };
     try env.apply_with(testing.io, .record, 5, "hello");
     try env.apply_with(testing.io, .checkpoint, 5, &redo_lsn);
-    try env.apply_with(testing.io, @enumFromInt(130), 6, "consumer");
+    try env.apply_with(testing.io, @fromBackingInt(130), 6, "consumer");
     try env.expect_stats(0, 0, 3);
     const after = try env.snapshot();
     defer testing.allocator.free(after);

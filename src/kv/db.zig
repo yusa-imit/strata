@@ -70,7 +70,7 @@ const map = errors.map;
 const pages_name = "pages.db";
 const wal_name = "wal";
 /// The root is the first allocation of `create` on a fresh page file (section 2).
-const root_id: Id = @enumFromInt(1);
+const root_id: Id = @fromBackingInt(1);
 
 pub const Engine = enum { btree };
 

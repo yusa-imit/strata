@@ -18,7 +18,7 @@ const lsn_test: u64 = 77;
 fn id_of(raw: u32) Id {
     assert(raw > 0);
     assert(raw < 1 << 20);
-    return @enumFromInt(raw);
+    return @fromBackingInt(raw);
 }
 
 fn raw32(page: []const u8, offset: usize) u32 {
@@ -121,7 +121,7 @@ test "full head spills to a new trunk and drains back through next_trunk" {
     var id_raw: u32 = 1;
     for (0..capacity + 1) |_| { // trunk id 1, then `capacity` entries fill it.
         const id = id_of(id_raw);
-        const head_page: ?[]u8 = if (head) |head_id| &pages[@intFromEnum(head_id)] else null;
+        const head_page: ?[]u8 = if (head) |head_id| &pages[@backingInt(head_id)] else null;
         const release = try fl.free(head, head_page, id, &pages[id_raw], lsn_test);
         head = release.head;
         id_raw += 1;
@@ -181,7 +181,7 @@ test "decode_trunk accepts a full trunk and rejects a non-trunk page" {
     patch(page, id, 28, capacity);
     try std.testing.expectEqual(capacity, (try fl.decode_trunk(page, id)).count);
 
-    h.encode(page, id, .{ .page_type = @enumFromInt(128), .lsn = 0 });
+    h.encode(page, id, .{ .page_type = @fromBackingInt(128), .lsn = 0 });
     try std.testing.expectError(error.Corrupted, fl.decode_trunk(page, id));
 }
 
@@ -219,7 +219,7 @@ const Model = struct {
     head: ?Id,
 
     fn page_of(model: *Model, id: Id) []u8 {
-        const raw: usize = @intFromEnum(id);
+        const raw: usize = @backingInt(id);
         assert(raw * model.page_size < model.pages.len);
         assert(id != .file_header);
         return model.pages[raw * model.page_size ..][0..model.page_size];
@@ -227,7 +227,7 @@ const Model = struct {
 
     fn head_page(model: *Model) ?[]u8 {
         assert(model.is_free.len * model.page_size == model.pages.len);
-        if (model.head) |head| assert(model.is_free[@intFromEnum(head)]);
+        if (model.head) |head| assert(model.is_free[@backingInt(head)]);
         return if (model.head) |head| model.page_of(head) else null;
     }
 
@@ -243,8 +243,8 @@ const Model = struct {
         while (trunk_id) |current| : (hops += 1) {
             try std.testing.expect(hops < model.is_free.len); // a longer walk is a cycle.
             const trunk = try fl.decode_trunk(model.page_of(current), current);
-            try std.testing.expect(!seen[@intFromEnum(current)]);
-            seen[@intFromEnum(current)] = true;
+            try std.testing.expect(!seen[@backingInt(current)]);
+            seen[@backingInt(current)] = true;
             const body = model.page_of(current);
             for (0..trunk.count) |slot| {
                 const entry = raw32(body, 32 + 4 * slot);
@@ -283,8 +283,8 @@ fn run_model(gpa: std.mem.Allocator, page_size: u32, id_count: u32, seed: u64) !
             const allocation = try fl.allocate(model.head, model.head_page(), op);
             model.head = allocation.head;
             if (allocation.id) |id| {
-                try std.testing.expect(is_free[@intFromEnum(id)]);
-                is_free[@intFromEnum(id)] = false;
+                try std.testing.expect(is_free[@backingInt(id)]);
+                is_free[@backingInt(id)] = false;
             } else {
                 try std.testing.expect(std.mem.findScalar(bool, is_free, true) == null);
             }

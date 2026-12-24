@@ -83,7 +83,7 @@ pub const PageManager = struct {
         errdefer handle.unlock(io);
 
         if (try handle.length(io) != 0) return error.AlreadyExists;
-        var scratch = [_]u8{0} ** header.page_size_max;
+        var scratch: [header.page_size_max]u8 = @splat(0);
         const page = scratch[0..options.page_size];
         const file_header: header.FileHeader = .{
             .page_size = options.page_size,
@@ -159,8 +159,8 @@ pub const PageManager = struct {
     /// after an error.
     pub fn read(self: *PageManager, io: Io, id: Id, buf: []u8) ReadError!header.Header {
         assert(buf.len == self.page_size);
-        assert(@intFromEnum(id) >= 1);
-        assert(@intFromEnum(id) < self.page_count);
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.page_count);
         self.file.readAtAll(io, buf, self.page_offset(id)) catch |err| switch (err) {
             error.UnexpectedEof => return error.TornWrite,
             else => |other| return other,
@@ -179,8 +179,8 @@ pub const PageManager = struct {
         page_header: header.Header,
     ) WriteError!void {
         assert(buf.len == self.page_size);
-        assert(@intFromEnum(id) >= 1);
-        assert(@intFromEnum(id) < self.page_count);
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.page_count);
         header.encode(buf, id, page_header);
         try self.file.writeAtAll(io, buf, self.page_offset(id));
     }
@@ -193,7 +193,7 @@ pub const PageManager = struct {
     pub fn allocate(self: *PageManager, io: Io) AllocateError!Id {
         assert(self.page_count >= 1);
         assert(header.page_size_valid(self.page_size));
-        var head_buf = [_]u8{0} ** header.page_size_max;
+        var head_buf: [header.page_size_max]u8 = @splat(0);
         const head_page = self.head_slice(&head_buf);
         if (head_page) |page| try self.read_trunk_raw(io, self.freelist_head.?, page);
         const popped = freelist.allocate(self.freelist_head, head_page, self.wal_lsn) catch |err| {
@@ -201,17 +201,17 @@ pub const PageManager = struct {
         };
 
         const id = popped.id orelse return self.allocate_grow(io, &head_buf);
-        if (@intFromEnum(id) >= self.page_count) return error.Corrupted;
+        if (@backingInt(id) >= self.page_count) return error.Corrupted;
         if (popped.head) |next| {
-            if (@intFromEnum(next) >= self.page_count) return error.Corrupted;
+            if (@backingInt(next) >= self.page_count) return error.Corrupted;
         }
         if (popped.head_dirty) try self.write_raw(io, self.freelist_head.?, head_page.?);
         if (popped.head != self.freelist_head) {
             try self.write_file_header(io, &head_buf, self.page_count, popped.head);
         }
         self.freelist_head = popped.head;
-        assert(@intFromEnum(id) >= 1);
-        assert(@intFromEnum(id) < self.page_count);
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.page_count);
         return id;
     }
 
@@ -221,8 +221,8 @@ pub const PageManager = struct {
     /// Never needs new space. Errors: the head trunk is unwritten or malformed (`Corrupted`,
     /// `ChecksumMismatch`). On error the manager is unchanged.
     pub fn free(self: *PageManager, io: Io, id: Id) FreeError!void {
-        assert(@intFromEnum(id) >= 1);
-        assert(@intFromEnum(id) < self.page_count);
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.page_count);
         return self.free_at(io, id, 0); // `max(wal_lsn, 0)` is `wal_lsn`: the plain free.
     }
 
@@ -232,12 +232,12 @@ pub const PageManager = struct {
     /// A `lsn` at or below `wal_lsn` is exactly `free`. Same preconditions, errors and
     /// on-error guarantee as `free`.
     pub fn free_at(self: *PageManager, io: Io, id: Id, lsn: u64) FreeError!void {
-        assert(@intFromEnum(id) >= 1);
-        assert(@intFromEnum(id) < self.page_count);
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.page_count);
         const stamp = @max(self.wal_lsn, lsn);
         assert(stamp >= self.wal_lsn);
-        var head_buf = [_]u8{0} ** header.page_size_max;
-        var freed_buf = [_]u8{0} ** header.page_size_max;
+        var head_buf: [header.page_size_max]u8 = @splat(0);
+        var freed_buf: [header.page_size_max]u8 = @splat(0);
         const head_page = self.head_slice(&head_buf);
         if (head_page) |page| try self.read_trunk_raw(io, self.freelist_head.?, page);
         const freed_page = freed_buf[0..self.page_size];
@@ -273,7 +273,7 @@ pub const PageManager = struct {
         assert(self.page_count >= 1);
         if (count <= self.page_count) return;
         if (count > self.page_count_max) return error.NoSpaceLeft;
-        var scratch = [_]u8{0} ** header.page_size_max;
+        var scratch: [header.page_size_max]u8 = @splat(0);
         try self.file.preallocate(io, @as(u64, count) * self.page_size);
         try self.write_file_header(io, &scratch, count, self.freelist_head);
         self.page_count = count;
@@ -293,7 +293,7 @@ pub const PageManager = struct {
     pub fn set_wal_lsn(self: *PageManager, io: Io, lsn: u64) WriteError!void {
         assert(lsn >= self.wal_lsn);
         assert(self.page_count >= 1);
-        var scratch = [_]u8{0} ** header.page_size_max;
+        var scratch: [header.page_size_max]u8 = @splat(0);
         const previous = self.wal_lsn;
         self.wal_lsn = lsn; // `write_file_header` reads it; restored on error.
         errdefer self.wal_lsn = previous;
@@ -329,9 +329,9 @@ pub const PageManager = struct {
         assert(new_count <= self.page_count_max);
         try self.file.preallocate(io, @as(u64, new_count) * self.page_size);
         try self.write_file_header(io, scratch, new_count, null);
-        const id: Id = @enumFromInt(self.page_count);
+        const id: Id = @fromBackingInt(self.page_count);
         self.page_count = new_count;
-        assert(@intFromEnum(id) == self.page_count - 1);
+        assert(@backingInt(id) == self.page_count - 1);
         return id;
     }
 
@@ -339,8 +339,8 @@ pub const PageManager = struct {
     /// once. A head outside the file or a short read is corruption of the list.
     fn read_trunk_raw(self: *PageManager, io: Io, head: Id, page: []u8) TrunkReadError!void {
         assert(page.len == self.page_size);
-        assert(@intFromEnum(head) >= 1);
-        if (@intFromEnum(head) >= self.page_count) return error.Corrupted;
+        assert(@backingInt(head) >= 1);
+        if (@backingInt(head) >= self.page_count) return error.Corrupted;
         self.file.readAtAll(io, page, self.page_offset(head)) catch |err| switch (err) {
             error.UnexpectedEof => return error.Corrupted,
             else => |other| return other,
@@ -349,7 +349,7 @@ pub const PageManager = struct {
 
     fn write_raw(self: *PageManager, io: Io, id: Id, page: []const u8) file.WriteError!void {
         assert(page.len == self.page_size);
-        assert(@intFromEnum(id) >= 1);
+        assert(@backingInt(id) >= 1);
         try self.file.writeAtAll(io, page, self.page_offset(id));
     }
 
@@ -374,9 +374,9 @@ pub const PageManager = struct {
     }
 
     fn page_offset(self: *const PageManager, id: Id) u64 {
-        assert(@intFromEnum(id) < self.page_count);
+        assert(@backingInt(id) < self.page_count);
         assert(header.page_size_valid(self.page_size));
-        return @as(u64, self.page_size) * @intFromEnum(id);
+        return @as(u64, self.page_size) * @backingInt(id);
     }
 };
 
@@ -393,7 +393,7 @@ fn trunk_error(err: header.DecodeError) error{ Corrupted, ChecksumMismatch } {
 fn open_file_header(io: Io, handle: file.File, page_size: u32) OpenError!header.FileHeader {
     assert(header.page_size_valid(page_size));
     assert(page_size >= header.page_size_min);
-    var scratch = [_]u8{0} ** header.page_size_max;
+    var scratch: [header.page_size_max]u8 = @splat(0);
     const prefix = scratch[0..header.page_size_min];
     handle.readAtAll(io, prefix, 0) catch |err| switch (err) {
         error.UnexpectedEof => return error.Corrupted,

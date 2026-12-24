@@ -45,8 +45,8 @@ pub fn split_point(page: []const u8, incoming_bytes: u32, at: u16) ParseError!u1
     const page_size = node.page_size_of(page);
     const count: u32 = node.get16(page, node.offset_count);
     const type_byte = page[node.offset_type];
-    const is_leaf = type_byte == @intFromEnum(header.Type.btree_leaf);
-    if (!is_leaf and type_byte != @intFromEnum(header.Type.btree_internal)) return error.Corrupted;
+    const is_leaf = type_byte == @backingInt(header.Type.btree_leaf);
+    if (!is_leaf and type_byte != @backingInt(header.Type.btree_internal)) return error.Corrupted;
     if (count > node.cell_count_max(page_size)) return error.Corrupted;
     assert(at <= count);
     const incoming_max = node.cell_bytes_max(page_size) + node.slot_size;

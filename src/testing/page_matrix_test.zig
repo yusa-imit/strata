@@ -38,7 +38,7 @@ const Id = header.Id;
 const Decode = fn (page: []const u8) header.DecodeError!void;
 
 /// Id of the swept page; id 1 so a `PageManager` over a two-page file can read it.
-const page_id: Id = @enumFromInt(1);
+const page_id: Id = @fromBackingInt(1);
 const page_count_file: u32 = 7;
 const lsn_test: u64 = 0x0102_0304_0506_0708;
 const stride: u64 = 127;
@@ -111,7 +111,7 @@ fn build_page(page: []u8, kind: Kind) void {
         .file_header => header.encode_file_header(page, .{
             .page_size = @intCast(page.len),
             .page_count = page_count_file,
-            .freelist_head = @enumFromInt(5),
+            .freelist_head = @fromBackingInt(5),
             .wal_lsn = lsn_test,
         }),
     }

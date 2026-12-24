@@ -73,7 +73,7 @@ fn model_step(pm: *PageManager, model: *Model, rng: std.Random, buf: []u8) !void
     const id = rng.intRangeAtMost(u32, 1, model_pages - 1);
     if (rng.boolean()) {
         rng.bytes(buf[header.header_size..]);
-        const kind: header.Type = @enumFromInt(rng.intRangeAtMost(u8, 128, 255));
+        const kind: header.Type = @fromBackingInt(rng.intRangeAtMost(u8, 128, 255));
         const lsn = rng.int(u64);
         try pm.write(testing.io, id_of(id), buf, .{ .page_type = kind, .lsn = lsn });
         model.record(id, buf, kind, lsn);

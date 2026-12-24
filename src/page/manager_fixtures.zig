@@ -18,7 +18,7 @@ const Id = header.Id;
 const PageManager = manager.PageManager;
 
 pub const page_count_max: u32 = 64;
-pub const consumer_type: header.Type = @enumFromInt(130);
+pub const consumer_type: header.Type = @fromBackingInt(130);
 pub const sizes_all = [_]u32{ 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 };
 pub const policies = [_]file_mod.SyncPolicy{ .none, .fdatasync, .fsync, .full_fsync };
 
@@ -42,7 +42,7 @@ pub fn opts(page_size: u32) manager.Options {
 pub fn id_of(raw: u32) Id {
     assert(raw >= 1);
     assert(raw < page_count_max);
-    return @enumFromInt(raw);
+    return @fromBackingInt(raw);
 }
 
 pub fn fh_of(page_size: u32, page_count: u32) header.FileHeader {

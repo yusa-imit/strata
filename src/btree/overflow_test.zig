@@ -142,7 +142,7 @@ test "overflow: delete returns every chain page and the page count balances" {
     try testing.expect(try f.tree.delete(testing.io, "k00001"));
     try testing.expectEqual(n, f.tree.frees_len);
     for (f.tree.frees_pending[0..n], 0..) |id, i| {
-        try testing.expectEqual(@as(u32, 2) + @as(u32, @intCast(i)), @intFromEnum(id));
+        try testing.expectEqual(@as(u32, 2) + @as(u32, @intCast(i)), @backingInt(id));
     }
     try testing.expectEqual(n, try f.tree.release_frees(testing.io));
     try fx.expect_get(&f.tree, "k00001", null);
@@ -162,12 +162,12 @@ const Damage = enum {
 
 fn damage_page(f: *Fixture, id: Id, how: Damage) !void {
     assert(id != .file_header);
-    assert(@intFromEnum(id) < f.pm.page_count);
+    assert(@backingInt(id) < f.pm.page_count);
     var pinned = try f.pool.fetchForUpdate(testing.io, id);
     defer pinned.release();
 
     const page = pinned.bytes_mut();
-    const raw = @intFromEnum(id);
+    const raw = @backingInt(id);
     var page_type = header.peek(page).page_type;
     switch (how) {
         .self_next => node.put32(page, 24, raw),
@@ -183,7 +183,7 @@ fn damage_page(f: *Fixture, id: Id, how: Damage) !void {
 
 fn damaged_fixture(f: *Fixture, how: Damage) !void {
     assert(@sizeOf(Fixture) > 0);
-    assert(@intFromEnum(how) < 7);
+    assert(@backingInt(how) < 7);
     try start(f, 512, 64);
     errdefer f.stop(testing.allocator);
 
@@ -194,7 +194,7 @@ fn damaged_fixture(f: *Fixture, how: Damage) !void {
         .back_next => 4,
         else => 3,
     };
-    try damage_page(f, @enumFromInt(target), how);
+    try damage_page(f, @fromBackingInt(target), how);
 }
 
 test "overflow: every malformed chain is Corrupted through get, validate and the cursor" {

@@ -27,7 +27,7 @@ pub fn make_pages(pm: *PageManager, dir: Io.Dir, size: u32, count: u32) !void {
 
     for (1..count + 1) |n| {
         const id = try pm.allocate(testing.io);
-        try testing.expectEqual(@as(u32, @intCast(n)), @intFromEnum(id));
+        try testing.expectEqual(@as(u32, @intCast(n)), @backingInt(id));
         try fx.write_pattern(pm, @intCast(n), buf, @intCast(n), n);
     }
 }
@@ -170,7 +170,7 @@ test "fetch: pages that fail to load are typed errors and leave their frame empt
     defer pm.close(testing.io);
 
     const unwritten = try pm.allocate(testing.io); // Page 4: grown, never written.
-    try testing.expectEqual(@as(u32, 4), @intFromEnum(unwritten));
+    try testing.expectEqual(@as(u32, 4), @backingInt(unwritten));
     const raw_file = try fx.raw_open(tmp.dir, "pool.db");
     defer raw_file.close(testing.io);
 

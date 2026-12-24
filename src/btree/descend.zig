@@ -52,7 +52,7 @@ pub fn descend(
     for (0..node.height_max(pool.page_size)) |_| {
         var pinned = if (for_update) try pool.fetchForUpdate(io, id) else try pool.fetch(io, id);
         const page = pinned.bytes();
-        if (page[node.offset_type] == @intFromEnum(header.Type.btree_leaf)) {
+        if (page[node.offset_type] == @backingInt(header.Type.btree_leaf)) {
             errdefer pinned.release();
 
             if (level_want) |want| {
@@ -73,7 +73,7 @@ pub fn descend(
         try view.check_link(id);
         const slot = try view.child_index(key);
         const child = try view.child_at(slot);
-        if (child == id or @intFromEnum(child) >= pool.pages.page_count) return error.Corrupted;
+        if (child == id or @backingInt(child) >= pool.pages.page_count) return error.Corrupted;
         path.ids[path.len] = id;
         path.slots[path.len] = slot;
         path.len += 1;

@@ -115,12 +115,12 @@ fn magic_is_zero(page: []const u8) bool {
 /// nothing else there; `free_trunk`, the B+Tree types 16..18 (ADR-0004 section 1) and consumer
 /// types (128..255) elsewhere.
 pub fn type_valid(id: Id, type_byte: u8) bool {
-    const file_header_byte: u8 = @intFromEnum(Type.file_header);
-    const free_trunk_byte: u8 = @intFromEnum(Type.free_trunk);
+    const file_header_byte: u8 = @backingInt(Type.file_header);
+    const free_trunk_byte: u8 = @backingInt(Type.free_trunk);
     assert(file_header_byte != free_trunk_byte);
     if (id == .file_header) return type_byte == file_header_byte;
-    const btree_first: u8 = @intFromEnum(Type.btree_leaf);
-    const btree_last: u8 = @intFromEnum(Type.btree_overflow);
+    const btree_first: u8 = @backingInt(Type.btree_leaf);
+    const btree_last: u8 = @backingInt(Type.btree_overflow);
     assert(btree_first < btree_last);
     if (type_byte >= btree_first and type_byte <= btree_last) return true;
     return type_byte == free_trunk_byte or type_byte >= type_consumer_min;
@@ -132,8 +132,8 @@ pub fn checksum(page: []const u8, id: Id) u32 {
     assert(page.len <= page_size_max);
     assert(page_len_valid(page.len));
     var id_bytes: [8]u8 = @splat(0);
-    put(u64, &id_bytes, 0, @intFromEnum(id));
-    assert(get(u32, &id_bytes, 0) == @intFromEnum(id));
+    put(u64, &id_bytes, 0, @backingInt(id));
+    assert(get(u32, &id_bytes, 0) == @backingInt(id));
     var hasher = codec.crc32c.Hasher.init();
     hasher.update(&id_bytes);
     hasher.update(page[0..offset_checksum]); // magic, page_type, flags, version
@@ -148,9 +148,9 @@ pub fn checksum(page: []const u8, id: Id) u32 {
 pub fn encode(page: []u8, id: Id, header: Header) void {
     assert(page.len <= page_size_max);
     assert(page_len_valid(page.len));
-    assert(type_valid(id, @intFromEnum(header.page_type)));
+    assert(type_valid(id, @backingInt(header.page_type)));
     @memcpy(page[offset_magic..][0..magic.len], &magic);
-    page[offset_type] = @intFromEnum(header.page_type);
+    page[offset_type] = @backingInt(header.page_type);
     page[offset_flags] = 0;
     put(u16, page, offset_version, format_version);
     put(u32, page, offset_checksum, 0);
@@ -175,7 +175,7 @@ pub fn decode(page: []const u8, id: Id) DecodeError!Header {
     if (!type_valid(id, type_byte)) return error.Corrupted;
     if (page[offset_flags] != 0) return error.Corrupted;
     if (get(u32, page, offset_reserved) != 0) return error.Corrupted;
-    return .{ .page_type = @enumFromInt(type_byte), .lsn = get(u64, page, offset_lsn) };
+    return .{ .page_type = @fromBackingInt(type_byte), .lsn = get(u64, page, offset_lsn) };
 }
 
 /// Reads `page_type` and `lsn` from the header bytes without verifying anything: no magic,
@@ -185,7 +185,7 @@ pub fn decode(page: []const u8, id: Id) DecodeError!Header {
 pub fn peek(page: []const u8) Header {
     assert(page.len <= page_size_max);
     assert(page_len_valid(page.len));
-    return .{ .page_type = @enumFromInt(page[offset_type]), .lsn = get(u64, page, offset_lsn) };
+    return .{ .page_type = @fromBackingInt(page[offset_type]), .lsn = get(u64, page, offset_lsn) };
 }
 
 /// Overwrites only the lsn field of an in-memory page; the checksum goes stale until the next
@@ -208,12 +208,12 @@ pub fn encode_file_header(page: []u8, file_header: FileHeader) void {
     assert(file_header.page_count >= 1);
     if (file_header.freelist_head) |head| {
         assert(head != .file_header);
-        assert(@intFromEnum(head) < file_header.page_count);
+        assert(@backingInt(head) < file_header.page_count);
     }
     @memset(page, 0);
     put(u32, page, offset_page_size, file_header.page_size);
     put(u32, page, offset_page_count, file_header.page_count);
-    const head_raw: u32 = if (file_header.freelist_head) |head| @intFromEnum(head) else 0;
+    const head_raw: u32 = if (file_header.freelist_head) |head| @backingInt(head) else 0;
     put(u32, page, offset_freelist_head, head_raw);
     put(u64, page, offset_wal_lsn, file_header.wal_lsn);
     encode(page, .file_header, .{ .page_type = .file_header, .lsn = 0 });
@@ -235,7 +235,7 @@ pub fn decode_file_header(page: []const u8) DecodeError!FileHeader {
     if (head_raw >= page_count and head_raw != 0) return error.Corrupted;
     if (get(u32, page, offset_file_reserved) != 0) return error.Corrupted;
     if (!std.mem.allEqual(u8, page[file_header_size..], 0)) return error.Corrupted;
-    const head: ?Id = if (head_raw == 0) null else @enumFromInt(head_raw);
+    const head: ?Id = if (head_raw == 0) null else @fromBackingInt(head_raw);
     return .{
         .page_size = get(u32, page, offset_page_size),
         .page_count = page_count,
@@ -253,7 +253,7 @@ pub fn peek_page_size(prefix: []const u8) DecodeError!u32 {
     if (magic_is_zero(prefix) and std.mem.allEqual(u8, prefix, 0)) return error.Unwritten;
     if (!std.mem.eql(u8, prefix[offset_magic..][0..magic.len], &magic)) return error.Corrupted;
     if (get(u16, prefix, offset_version) != format_version) return error.Corrupted;
-    if (prefix[offset_type] != @intFromEnum(Type.file_header)) return error.Corrupted;
+    if (prefix[offset_type] != @backingInt(Type.file_header)) return error.Corrupted;
     const page_size = get(u32, prefix, offset_page_size);
     if (!page_size_valid(page_size)) return error.Corrupted;
     return page_size;

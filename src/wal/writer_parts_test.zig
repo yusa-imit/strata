@@ -30,7 +30,7 @@ fn images_payload() ![]u8 {
     std.mem.writeInt(u32, payload[0..4], 1, .little);
     std.mem.writeInt(u32, payload[4..8], page_size, .little);
     std.mem.writeInt(u32, payload[8..12], 1, .little);
-    header.encode(payload[12..], @enumFromInt(1), .{ .page_type = .btree_leaf, .lsn = 1 });
+    header.encode(payload[12..], @fromBackingInt(1), .{ .page_type = .btree_leaf, .lsn = 1 });
     return payload;
 }
 

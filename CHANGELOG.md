@@ -52,6 +52,9 @@ All notable changes to this project are documented in this file. The format foll
   its frames are cut. This is fine: `kv.Db` is unreleased.
 - `kv.Error` no longer has `NotImplemented`.
 - `Tree.insert` and `Tree.delete` with a writer attached assert the pool's WAL gate is on.
+- Migrated to Zig 0.17.1: `build.zig.zon` requires `minimum_zig_version = "0.17.1"`, so
+  consumers need that compiler. No public declaration and no on-disk byte changes: databases
+  written by the 0.16.0 and 0.17.1 builds are identical and each opens the other's.
 
 ### Docs
 - ADR-0005 kv layout v1: directory names, root = page 1, create and open order, a `commit`

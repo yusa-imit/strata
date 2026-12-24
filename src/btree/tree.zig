@@ -157,7 +157,7 @@ pub const Tree = struct {
             .value_buf = value_buf,
         };
         assert(target.root != .file_header);
-        assert(@intFromEnum(target.root) < pool.pages.page_count);
+        assert(@backingInt(target.root) < pool.pages.page_count);
     }
 
     /// Attaches the log (`frees_pending` must be empty: release it first). From now on `insert`
@@ -202,7 +202,7 @@ pub const Tree = struct {
         assert(value_buf.len <= node.value_len_max);
         assert(pool.pages.page_count >= 1);
         if (root == .file_header) return error.Corrupted;
-        if (@intFromEnum(root) >= pool.pages.page_count) return error.Corrupted;
+        if (@backingInt(root) >= pool.pages.page_count) return error.Corrupted;
         target.* = .{
             .pool = pool,
             .root = root,
@@ -335,7 +335,7 @@ pub const Tree = struct {
         const unlinked = self.frees_pending[frees_from..self.frees_len];
         var kept: u32 = 0;
         for (pool.track[0..pool.track_len]) |raw| {
-            if (std.mem.findScalar(Id, unlinked, @enumFromInt(raw)) != null) continue;
+            if (std.mem.findScalar(Id, unlinked, @fromBackingInt(raw)) != null) continue;
             pool.track[kept] = raw;
             kept += 1;
         }
@@ -374,7 +374,7 @@ pub const Tree = struct {
         var parts: [1 + 2 * images_chunk_max][]const u8 = undefined;
         parts[0] = &prefix;
         for (ids, 0..) |raw, index| {
-            guards[index] = try self.pool.fetchForUpdate(io, @enumFromInt(raw));
+            guards[index] = try self.pool.fetchForUpdate(io, @fromBackingInt(raw));
             pinned += 1;
             std.mem.writeInt(u32, &id_bytes[index], raw, .little);
             parts[1 + 2 * index] = &id_bytes[index];

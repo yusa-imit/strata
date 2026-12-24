@@ -57,7 +57,7 @@ pub fn chain_len(page_size: u32, value_len: u32) u32 {
 
 /// Marks `id` in the bitmap; a page already marked is shared, which is `Corrupted`.
 pub fn mark_visited(bits: []u8, id: Id) node.ParseError!void {
-    const raw = @intFromEnum(id);
+    const raw = @backingInt(id);
     assert(raw != 0);
     assert(bits.len * 8 > raw);
     const mask = @as(u8, 1) << @intCast(raw % 8);
@@ -91,7 +91,7 @@ pub fn write(
         }
         const start: u32 = @intCast(index * capacity);
         const len: u32 = @min(capacity, @as(u32, @intCast(value.len)) - start);
-        const next: u32 = if (last) 0 else @intFromEnum(ids[index + 1]);
+        const next: u32 = if (last) 0 else @backingInt(ids[index + 1]);
         var pinned = try pool.fetchNew(io, ids[index]);
         defer pinned.release();
 
@@ -118,7 +118,7 @@ pub fn walk(pool: *BufferPool, io: Io, spill: node.Overflow, sink: Sink) ChainEr
     var id = spill.head;
     var offset: u32 = 0;
     for (0..pages) |index| {
-        if (id == .file_header or @intFromEnum(id) >= pool.pages.page_count) {
+        if (id == .file_header or @backingInt(id) >= pool.pages.page_count) {
             return error.Corrupted;
         }
         if (sink.visited) |bits| try mark_visited(bits, id);
@@ -126,21 +126,21 @@ pub fn walk(pool: *BufferPool, io: Io, spill: node.Overflow, sink: Sink) ChainEr
         defer pinned.release();
 
         const page = pinned.bytes();
-        if (page[node.offset_type] != @intFromEnum(header.Type.btree_overflow)) {
+        if (page[node.offset_type] != @backingInt(header.Type.btree_overflow)) {
             return error.Corrupted;
         }
         const last = index + 1 == pages;
         const len = node.get32(page, offset_len);
         const next = node.get32(page, offset_next);
         if (len != (if (last) spill.len - offset else capacity)) return error.Corrupted;
-        if ((next == 0) != last or next == @intFromEnum(id)) return error.Corrupted;
+        if ((next == 0) != last or next == @backingInt(id)) return error.Corrupted;
         if (sink.visited != null) {
             if (!std.mem.allEqual(u8, page[offset_data + len ..], 0)) return error.Corrupted;
         }
         if (sink.data) |data| @memcpy(data[offset..][0..len], page[offset_data..][0..len]);
         if (sink.ids) |ids| ids[index] = id;
         offset += len;
-        id = @enumFromInt(next);
+        id = @fromBackingInt(next);
     }
     assert(offset == spill.len);
 }

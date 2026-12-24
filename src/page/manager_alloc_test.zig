@@ -26,13 +26,13 @@ fn opts_room(page_size: u32, page_count_max: u32) Options {
 fn id_at(raw: u32) Id {
     assert(raw >= 1);
     assert(raw <= roomy_max);
-    return @enumFromInt(raw);
+    return @fromBackingInt(raw);
 }
 
 fn id_raw(id: Id) u32 {
     assert(id != .file_header);
-    assert(@intFromEnum(id) >= 1);
-    return @intFromEnum(id);
+    assert(@backingInt(id) >= 1);
+    return @backingInt(id);
 }
 
 fn alloc_raw(pm: *PageManager) !u32 {
@@ -127,7 +127,7 @@ test "free: a full trunk spills into a new one and the whole list drains back" {
     try testing.expectEqual(@as(?Id, id_at(capacity + 2)), pm.freelist_head);
     try check_chain(&pm, total, &.{});
 
-    var seen = [_]bool{false} ** (roomy_max + 1);
+    var seen: [roomy_max + 1]bool = @splat(false);
     for (0..total) |_| {
         const got = try alloc_raw(&pm);
         try testing.expect(got >= 1 and got <= total);
@@ -318,7 +318,7 @@ test "model: seeded allocate, free, write and reopen keep live and free pages a 
     var prng = std.Random.DefaultPrng.init(model_seed);
     const rng = prng.random();
     var buf: [512]u8 = undefined;
-    var stamp = [_]u32{0} ** (roomy_max + 1);
+    var stamp: [roomy_max + 1]u32 = @splat(0);
     var step: u32 = 0;
     while (step < model_steps) : (step += 1) {
         const grow = live.items.len == 0 or (rng.boolean() and live.items.len < 200);

@@ -343,7 +343,7 @@ fn rightmost(pool: *BufferPool, io: Io, start: Id, level_first: ?u8) Error!PageG
     for (0..node.height_max(pool.page_size)) |_| {
         var pinned = try pool.fetch(io, id);
         const page = pinned.bytes();
-        if (page[node.offset_type] == @intFromEnum(header.Type.btree_leaf)) {
+        if (page[node.offset_type] == @backingInt(header.Type.btree_leaf)) {
             errdefer pinned.release();
 
             if (want) |level| {
@@ -387,7 +387,7 @@ fn key_copy(buf: *[node.key_len_cap]u8, key: []const u8) []const u8 {
 fn id_valid(pool: *const BufferPool, id: Id) bool {
     assert(pool.pages.page_count >= 1);
     assert(pool.page_size == pool.pages.page_size);
-    return id != .file_header and @intFromEnum(id) < pool.pages.page_count;
+    return id != .file_header and @backingInt(id) < pool.pages.page_count;
 }
 
 test {

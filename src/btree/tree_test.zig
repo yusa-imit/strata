@@ -72,7 +72,7 @@ const Fixture = struct {
     fn root_u32(self: *const Fixture) u32 {
         assert(self.tree.root != .file_header);
         assert(self.tree.page_size >= header.page_size_min);
-        return @intFromEnum(self.tree.root);
+        return @backingInt(self.tree.root);
     }
 };
 
@@ -232,7 +232,7 @@ test "open: a persisted root outside the file is Corrupted and leaves the target
 
     var t: Tree = f.tree;
     const before = t;
-    const past: header.Id = @enumFromInt(f.pm.page_count);
+    const past: header.Id = @fromBackingInt(f.pm.page_count);
     try testing.expectError(error.Corrupted, Tree.open(&t, &f.pool, .file_header, &no_frees, vbuf));
     try testing.expectError(error.Corrupted, Tree.open(&t, &f.pool, past, &no_frees, vbuf));
     try testing.expectEqual(before.root, t.root);
@@ -325,13 +325,13 @@ test "full leaf: a new key and a growing overwrite split it instead of failing" 
             var guard = try f.pool.fetch(testing.io, f.tree.root);
             defer guard.release();
 
-            if (guard.bytes()[node.offset_type] != @intFromEnum(header.Type.btree_leaf)) break;
+            if (guard.bytes()[node.offset_type] != @backingInt(header.Type.btree_leaf)) break;
         }
         try testing.expect(count >= 4 and count < 100_000); // The root left leaf form: a split.
-        try testing.expectEqual(@as(u32, 1), @intFromEnum(f.tree.root)); // Same root id.
+        try testing.expectEqual(@as(u32, 1), @backingInt(f.tree.root)); // Same root id.
         try testing.expectEqual(@as(u32, 4), f.pm.page_count); // Root plus two halves (plus 0).
         try f.tree.validate(testing.io, testing.allocator);
-        const grow = [_]u8{'g'} ** 100; // Inline at every size (cell max at 512 is 118).
+        const grow: [100]u8 = @splat('g'); // Inline at every size (cell max at 512 is 118).
         try f.tree.insert(testing.io, "k00000", &grow); // Outgrows its leaf's free space.
         try expect_get(&f.tree, "k00000", &grow);
         try f.tree.insert(testing.io, "k00000", "w");
@@ -366,13 +366,13 @@ fn craft_root(f: *Fixture, edit: Edit) !void {
 
 fn edit_count_huge(page: []u8) anyerror!void {
     assert(page.len >= 64);
-    assert(page[node.offset_type] == @intFromEnum(header.Type.btree_leaf));
+    assert(page[node.offset_type] == @backingInt(header.Type.btree_leaf));
     node.put16(page, node.offset_count, 0xFFFF);
 }
 
 fn edit_type_internal(page: []u8) anyerror!void {
     assert(page.len >= 64);
-    page[node.offset_type] = @intFromEnum(header.Type.btree_internal);
+    page[node.offset_type] = @backingInt(header.Type.btree_internal);
 }
 
 fn edit_self_link(page: []u8) anyerror!void {
@@ -412,7 +412,7 @@ fn edit_key_before_unsorted(page: []u8) anyerror!void {
 fn edit_overflow_cell(page: []u8) anyerror!void {
     assert(page.len == 512);
     assert(node.get16(page, node.offset_count) == 0);
-    const spill: node.Overflow = .{ .head = @enumFromInt(2), .len = 1000 };
+    const spill: node.Overflow = .{ .head = @fromBackingInt(2), .len = 1000 };
     try node.leaf_insert(page, 0, "k", .{ .overflow = spill });
 }
 

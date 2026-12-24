@@ -528,7 +528,7 @@ test "fixture encoded stream decodes back to the values at every size" {
 
     var offset: u32 = 0;
     var expected_len: u64 = 0;
-    var size_seen = [_]bool{false} ** (codec.varint.encoded_size_max + 1);
+    var size_seen: [codec.varint.encoded_size_max + 1]bool = @splat(false);
     for (fixture.values) |value| {
         const decoded = try codec.varint.decode(fixture.encoded[offset..fixture.encoded_len]);
         try std.testing.expectEqual(value, decoded.value);
@@ -558,7 +558,7 @@ test "hash kernels report the work and checksum what an independent hash compute
     var xxhash_expected: u64 = 0;
     for (0..fixture.pass_count) |pass| {
         fixture.bytes[0] = @truncate(pass);
-        crc_expected +%= std.hash.crc.Crc32Iscsi.hash(fixture.bytes);
+        crc_expected +%= std.hash.crc.@"CRC-32/ISCSI".hash(fixture.bytes);
         xxhash_expected +%= std.hash.XxHash64.hash(0, fixture.bytes);
     }
     const crc = try Crc32cKernelType(.software).run(&fixture);

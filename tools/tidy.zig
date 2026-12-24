@@ -11,7 +11,7 @@
 //! (default `.`), skipping `.zig-cache`, `zig-out`, `zig-pkg`, loads `--baseline` (default
 //! `tools/tidy_baseline.txt`, a missing file means an empty baseline), lints every `.zig` file
 //! found, prints the report to stdout, and exits 1 on any finding.
-//! Built for Zig 0.16.0 (`std.Io.Dir`); no allocator is retained past `main`'s own arena.
+//! Built for Zig 0.17.1 (`std.Io.Dir`); no allocator is retained past `main`'s own arena.
 
 const std = @import("std");
 const scanner = @import("tidy/scanner.zig");

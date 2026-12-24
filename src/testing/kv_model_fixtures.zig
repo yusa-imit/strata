@@ -93,8 +93,8 @@ pub const Stats = struct {
     pub fn add(self: *Stats, other: Stats) void {
         assert(self.faulted <= self.rounds); // A fault is counted in the round it ends.
         assert(other.faulted <= other.rounds);
-        inline for (std.meta.fields(Stats)) |field| {
-            @field(self, field.name) += @field(other, field.name);
+        inline for (@typeInfo(Stats).@"struct".field_names) |name| {
+            @field(self, name) += @field(other, name);
         }
         assert(self.faulted <= self.rounds);
     }

@@ -15,7 +15,7 @@ const page_sizes = [_]u32{ 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 };
 fn id_of(raw: u32) Id {
     assert(raw > 0);
     assert(raw < 1 << 20);
-    return @enumFromInt(raw);
+    return @fromBackingInt(raw);
 }
 
 fn put16(page: []u8, offset: usize, value: u16) void {
@@ -346,8 +346,8 @@ test "section 10 cell(i): truncated, overlong and oversized varints are Corrupte
         &.{0x80}, // key_len truncated: continuation bit with nothing after it
         &.{ 0x80, 0x00 }, // key_len overlong
         &.{ 0x01, 0x80 }, // value_len truncated
-        &([_]u8{0xFF} ** 10), // ten continuation bytes: a real oversized varint
-        &([_]u8{0xFF} ** 9 ++ [_]u8{0x01}), // decodes to u64 max, far above key_len_max
+        &@as([10]u8, @splat(0xFF)), // ten continuation bytes: a real oversized varint
+        &(@as([9]u8, @splat(0xFF)) ++ [_]u8{0x01}), // decodes to u64 max, far above key_len_max
     };
     for (cases) |bytes| {
         const page = try new_leaf(gpa, 512, id_of(1));

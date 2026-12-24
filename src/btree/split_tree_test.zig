@@ -16,7 +16,7 @@ const fx = @import("tree_fixtures.zig");
 const buffer_pool_guard = @import("../cache/buffer_pool.zig").PageGuard;
 
 const Fixture = fx.Fixture;
-const big_value = "v" ** 60; // Larger than any space a full node has left.
+const big_value = &@as([60]u8, @splat('v')); // Larger than any space a full node has left.
 const Tree = tree_mod.Tree;
 var no_frees: [1]header.Id = undefined; // Storage for trees that never delete.
 
@@ -61,7 +61,7 @@ test "split: 10k sequential inserts at 512 B and 4 KiB validate and read back" {
         }
         try fx.expect_get(&f.tree, "k99999", null);
         try fx.expect_get(&f.tree, "", null);
-        try testing.expectEqual(@as(u32, 1), @intFromEnum(f.tree.root));
+        try testing.expectEqual(@as(u32, 1), @backingInt(f.tree.root));
         try testing.expect(f.pm.page_count > 20);
     }
 }
@@ -228,7 +228,7 @@ test "split: PoolExhausted and NoSpaceLeft are returned before any existing page
 
 /// Fills `page` (an internal or leaf node already formatted) with ascending cells until full.
 fn fill_internal(page: []u8, child: header.Id, prefix: u8) !void {
-    assert(page[node.offset_type] == @intFromEnum(header.Type.btree_internal));
+    assert(page[node.offset_type] == @backingInt(header.Type.btree_internal));
     assert(child != .file_header);
     var n: u32 = 0;
     while (n < 100_000) : (n += 1) {
@@ -244,7 +244,7 @@ fn fill_internal(page: []u8, child: header.Id, prefix: u8) !void {
 }
 
 fn fill_leaf(page: []u8) !void {
-    assert(page[node.offset_type] == @intFromEnum(header.Type.btree_leaf));
+    assert(page[node.offset_type] == @backingInt(header.Type.btree_leaf));
     assert(page.len >= header.page_size_min);
     var n: u32 = 0;
     while (n < 100_000) : (n += 1) {
@@ -265,7 +265,7 @@ fn fill_leaf(page: []u8) !void {
 fn build_full_chain(f: *Fixture, height: u8) !void {
     assert(height >= 2 and height <= node.height_max(f.pool.page_size));
     assert(f.pm.page_count == 2); // Page 0 and the root.
-    const dummy: header.Id = @enumFromInt(2); // The leaf: a valid id that is no internal node's.
+    const dummy: header.Id = @fromBackingInt(2); // The leaf: a valid id that is no internal node's.
     var child: header.Id = undefined;
     var level: u8 = 0;
     while (level < height) : (level += 1) {
@@ -304,7 +304,7 @@ test "split: HeightLimit at the deepest tree is returned in prepare, nothing cha
         defer testing.allocator.free(saved);
 
         for (1..count_before) |id| {
-            var guard = try f.pool.fetch(testing.io, @enumFromInt(id));
+            var guard = try f.pool.fetch(testing.io, @fromBackingInt(@intCast(id)));
             defer guard.release();
 
             @memcpy(saved[id * size ..][0..size], guard.bytes());
@@ -313,7 +313,7 @@ test "split: HeightLimit at the deepest tree is returned in prepare, nothing cha
         try testing.expectError(error.HeightLimit, err);
         try testing.expectEqual(count_before, f.pm.page_count); // Nothing was allocated.
         for (1..count_before) |id| {
-            var guard = try f.pool.fetch(testing.io, @enumFromInt(id));
+            var guard = try f.pool.fetch(testing.io, @fromBackingInt(@intCast(id)));
             defer guard.release();
 
             try testing.expectEqualSlices(u8, saved[id * size ..][0..size], guard.bytes());
@@ -351,7 +351,7 @@ fn snapshot(f: *Fixture, out: []u8) !void {
     assert(f.pool.page_size == 512);
     assert(out.len == @as(usize, f.pm.page_count) * 512);
     for (1..f.pm.page_count) |id| {
-        var guard = try f.pool.fetch(testing.io, @enumFromInt(id));
+        var guard = try f.pool.fetch(testing.io, @fromBackingInt(@intCast(id)));
         defer guard.release();
 
         @memcpy(out[id * 512 ..][0..512], guard.bytes());
@@ -362,7 +362,7 @@ fn expect_unchanged(f: *Fixture, before: []const u8) !void {
     assert(before.len == @as(usize, f.pm.page_count) * 512);
     assert(f.pool.pinned_count() == 0);
     for (1..f.pm.page_count) |id| {
-        var guard = try f.pool.fetch(testing.io, @enumFromInt(id));
+        var guard = try f.pool.fetch(testing.io, @fromBackingInt(@intCast(id)));
         defer guard.release();
 
         try testing.expectEqualSlices(u8, before[id * 512 ..][0..512], guard.bytes());
@@ -465,7 +465,7 @@ test "split: a root leaf with a next link is Corrupted before any split" {
         node.leaf_insert(guard.bytes_mut(), count, key, .{ .bytes = "vv" }) catch break;
     }
     var guard = try f.pool.fetchForUpdate(testing.io, f.tree.root);
-    node.set_next(guard.bytes_mut(), @enumFromInt(1 + 1));
+    node.set_next(guard.bytes_mut(), @fromBackingInt(1 + 1));
     guard.release();
     var before: [512]u8 = undefined;
     var after: [512]u8 = undefined;
@@ -508,7 +508,7 @@ test "split: an ancestor with a cell child equal to itself is Corrupted" {
     _ = try prepare_full_right(&f);
     var guard = try f.pool.fetchForUpdate(testing.io, f.tree.root);
     const page = guard.bytes_mut();
-    std.mem.writeInt(u32, page[page.len - 4 ..][0..4], @intFromEnum(f.tree.root), .little);
+    std.mem.writeInt(u32, page[page.len - 4 ..][0..4], @backingInt(f.tree.root), .little);
     guard.release();
     try expect_insert_corrupted(&f);
 }
@@ -542,7 +542,7 @@ fn expect_unchanged_prefix(f: *Fixture, before: []const u8) !void {
     assert(before.len % 512 == 0);
     assert(f.pool.pinned_count() == 0);
     for (1..@divExact(before.len, 512)) |id| {
-        var guard = try f.pool.fetch(testing.io, @enumFromInt(id));
+        var guard = try f.pool.fetch(testing.io, @fromBackingInt(@intCast(id)));
         defer guard.release();
 
         try testing.expectEqualSlices(u8, before[id * 512 ..][0..512], guard.bytes());

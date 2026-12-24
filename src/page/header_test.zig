@@ -37,7 +37,7 @@ fn reference_checksum(gpa: std.mem.Allocator, page: []const u8, id: Id) !u32 {
     assert(page.len <= page_size_max);
     const scratch = try gpa.alloc(u8, 8 + page.len);
     defer gpa.free(scratch);
-    std.mem.writeInt(u64, scratch[0..8], @intFromEnum(id), .little);
+    std.mem.writeInt(u64, scratch[0..8], @backingInt(id), .little);
     @memcpy(scratch[8..], page);
     @memset(scratch[16..20], 0);
     return codec.crc32c.checksum(scratch);
@@ -102,8 +102,8 @@ fn file_header_page(gpa: std.mem.Allocator, size: u32, file_header: FileHeader) 
 }
 
 fn id_of(value: u32) Id {
-    const id: Id = @enumFromInt(value);
-    assert(@intFromEnum(id) == value);
+    const id: Id = @fromBackingInt(value);
+    assert(@backingInt(id) == value);
     assert((id == .file_header) == (value == 0));
     return id;
 }
@@ -164,7 +164,7 @@ test "page header: round trip holds for boundary ids, lsn values, and consumer t
         for (lsns) |lsn| {
             for (types) |type_byte| {
                 prng.random().bytes(&page);
-                const expected: Header = .{ .page_type = @enumFromInt(type_byte), .lsn = lsn };
+                const expected: Header = .{ .page_type = @fromBackingInt(type_byte), .lsn = lsn };
                 encode(&page, id_of(id_value), expected);
                 const actual = try decode(&page, id_of(id_value));
                 try std.testing.expectEqual(expected.page_type, actual.page_type);
@@ -240,7 +240,7 @@ test "page header: checksum differs for every single-bit change of the id" {
     const base = id_of(0xA5A5_5A5A);
     const base_sum = checksum(&page, base);
     for (0..32) |bit_index| {
-        const other = id_of(@intFromEnum(base) ^ (@as(u32, 1) << @intCast(bit_index)));
+        const other = id_of(@backingInt(base) ^ (@as(u32, 1) << @intCast(bit_index)));
         try std.testing.expect(base_sum != checksum(&page, other));
     }
     try std.testing.expect(checksum(&page, .file_header) != checksum(&page, id_of(1)));
@@ -288,7 +288,7 @@ test "page header: a valid page decoded under any other id is a checksum mismatc
                 try std.testing.expectError(error.ChecksumMismatch, decode(page, id_of(edge)));
             }
             for (0..32) |bit_index| {
-                const b = id_of(@intFromEnum(a) ^ (@as(u32, 1) << @intCast(bit_index)));
+                const b = id_of(@backingInt(a) ^ (@as(u32, 1) << @intCast(bit_index)));
                 try std.testing.expectError(error.ChecksumMismatch, decode(page, b));
             }
         }
@@ -381,7 +381,7 @@ test "page header: every page_type byte is classified per ADR section 1 at id 5"
         const accepted = type_value == 2 or btree_type or type_value >= 128;
         if (accepted) {
             const header = try decode(&page, id_of(5));
-            const returned: u8 = @intFromEnum(header.page_type);
+            const returned: u8 = @backingInt(header.page_type);
             try std.testing.expectEqual(@as(u8, @intCast(type_value)), returned);
             try std.testing.expectEqual(@as(u64, 9), header.lsn);
         } else {
@@ -394,16 +394,16 @@ test "page header: every page_type byte is classified per ADR section 1 at id 5"
 }
 
 test "page header: btree types 16..18 are named, round trip, and are illegal at id 0" {
-    try std.testing.expectEqual(@as(u8, 16), @intFromEnum(Type.btree_leaf));
-    try std.testing.expectEqual(@as(u8, 17), @intFromEnum(Type.btree_internal));
-    try std.testing.expectEqual(@as(u8, 18), @intFromEnum(Type.btree_overflow));
+    try std.testing.expectEqual(@as(u8, 16), @backingInt(Type.btree_leaf));
+    try std.testing.expectEqual(@as(u8, 17), @backingInt(Type.btree_internal));
+    try std.testing.expectEqual(@as(u8, 18), @backingInt(Type.btree_overflow));
     var page: [512]u8 = @splat(0);
     for ([_]Type{ .btree_leaf, .btree_internal, .btree_overflow }) |page_type| {
         encode(&page, id_of(1), .{ .page_type = page_type, .lsn = 3 });
         const decoded = try decode(&page, id_of(1));
         try std.testing.expectEqual(page_type, decoded.page_type);
-        try std.testing.expect(h.type_valid(id_of(1), @intFromEnum(page_type)));
-        try std.testing.expect(!h.type_valid(.file_header, @intFromEnum(page_type)));
+        try std.testing.expect(h.type_valid(id_of(1), @backingInt(page_type)));
+        try std.testing.expect(!h.type_valid(.file_header, @backingInt(page_type)));
     }
     try std.testing.expect(!h.type_valid(id_of(1), 19));
     try std.testing.expect(!h.type_valid(id_of(1), 31));
@@ -780,7 +780,7 @@ fn fuzz_decode(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expect(file_header.page_count >= 1);
         if (file_header.freelist_head) |head| {
             try std.testing.expect(head != .file_header);
-            try std.testing.expect(@intFromEnum(head) < file_header.page_count);
+            try std.testing.expect(@backingInt(head) < file_header.page_count);
         }
     } else |_| {}
     if (peek_page_size(page[0..page_size_min])) |size| {

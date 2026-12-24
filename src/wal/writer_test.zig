@@ -101,7 +101,7 @@ test "writer: checkpoint, page image and consumer frames are framed and read bac
         std.mem.writeInt(u64, &redo, w.next_lsn, .little); // Sharp checkpoint: redo = own LSN.
         const checkpoint_lsn = try w.append(testing.io, .checkpoint, &redo);
         try testing.expectEqual(@as(Lsn, 1 + 17 + 516), checkpoint_lsn);
-        const consumer: frame.Type = @enumFromInt(200);
+        const consumer: frame.Type = @fromBackingInt(200);
         _ = try w.append(testing.io, consumer, "mine");
         w.check_invariants();
     }
@@ -116,7 +116,7 @@ test "writer: checkpoint, page image and consumer frames are framed and read bac
     try testing.expectEqual(frame.Type.checkpoint, second.frame_type);
     try testing.expectEqualSlices(u8, &redo, second.payload);
     const third = (try rd.next(testing.io)).?;
-    try testing.expectEqual(@as(u8, 200), @intFromEnum(third.frame_type));
+    try testing.expectEqual(@as(u8, 200), @backingInt(third.frame_type));
     try testing.expectEqualSlices(u8, "mine", third.payload);
     try rfx.expect_eof(&rd);
 }
@@ -138,10 +138,10 @@ test "writer: a payload the format forbids is InvalidFrame and changes nothing" 
         .{ .frame_type = .checkpoint, .payload = &redo_zero },
         .{ .frame_type = .checkpoint, .payload = &redo_over },
         .{ .frame_type = .page_image, .payload = "xyz" },
-        .{ .frame_type = .page_image, .payload = &([_]u8{0} ** 100) },
-        .{ .frame_type = @enumFromInt(0), .payload = pa },
-        .{ .frame_type = @enumFromInt(4), .payload = pa },
-        .{ .frame_type = @enumFromInt(127), .payload = pa },
+        .{ .frame_type = .page_image, .payload = &@as([100]u8, @splat(0)) },
+        .{ .frame_type = @fromBackingInt(0), .payload = pa },
+        .{ .frame_type = @fromBackingInt(4), .payload = pa },
+        .{ .frame_type = @fromBackingInt(127), .payload = pa },
     };
     for (bad) |case| {
         const refused = w.append(testing.io, case.frame_type, case.payload);

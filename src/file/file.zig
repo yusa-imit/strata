@@ -104,7 +104,7 @@ pub const File = struct {
     /// Releases the handle; the value (and every copy of it) is invalid afterwards.
     pub fn close(self: File, io: Io) void {
         assert(!self.direct); // `direct` is rejected at `open` this cycle.
-        assert(@intFromEnum(self.sync_policy) <= @intFromEnum(SyncPolicy.full_fsync));
+        assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         self.handle.close(io);
     }
 
@@ -170,7 +170,7 @@ pub const File = struct {
     /// Current end-of-file offset in bytes.
     pub fn length(self: File, io: Io) LengthError!u64 {
         assert(!self.direct);
-        assert(@intFromEnum(self.sync_policy) <= @intFromEnum(SyncPolicy.full_fsync));
+        assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         const len = try self.handle.length(io);
         assert(len <= offset_max);
         return len;
@@ -189,7 +189,7 @@ pub const File = struct {
     /// Flushes per `sync_policy`: `.none` returns without touching the handle.
     pub fn sync(self: File, io: Io) SyncError!void {
         assert(!self.direct);
-        assert(@intFromEnum(self.sync_policy) <= @intFromEnum(SyncPolicy.full_fsync));
+        assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         switch (self.sync_policy) {
             .none => return,
             .fdatasync => try platform.sync_data(io, self.handle),
@@ -232,7 +232,7 @@ pub const File = struct {
     /// Releases the lock taken by `lock` or `tryLock` (or `options.lock` at open).
     pub fn unlock(self: File, io: Io) void {
         assert(!self.direct);
-        assert(@intFromEnum(self.sync_policy) <= @intFromEnum(SyncPolicy.full_fsync));
+        assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         self.handle.unlock(io);
     }
 };
@@ -254,10 +254,10 @@ const create_rw = fixtures.create_rw;
 const expect_length = fixtures.expect_length;
 
 test "file: SyncPolicy discriminants are frozen" {
-    try testing.expectEqual(@as(u8, 0), @intFromEnum(SyncPolicy.none));
-    try testing.expectEqual(@as(u8, 1), @intFromEnum(SyncPolicy.fdatasync));
-    try testing.expectEqual(@as(u8, 2), @intFromEnum(SyncPolicy.fsync));
-    try testing.expectEqual(@as(u8, 3), @intFromEnum(SyncPolicy.full_fsync));
+    try testing.expectEqual(@as(u8, 0), @backingInt(SyncPolicy.none));
+    try testing.expectEqual(@as(u8, 1), @backingInt(SyncPolicy.fdatasync));
+    try testing.expectEqual(@as(u8, 2), @backingInt(SyncPolicy.fsync));
+    try testing.expectEqual(@as(u8, 3), @backingInt(SyncPolicy.full_fsync));
     try testing.expectEqual(@as(usize, 1), @sizeOf(SyncPolicy));
 }
 
@@ -440,7 +440,7 @@ test "file: writing past EOF extends the file and the gap reads as zeros" {
 
     var back: [12]u8 = @splat(0xFF);
     try f.readAtAll(io, &back, 0);
-    const expected = "ab" ++ "\x00" ** 8 ++ "cd";
+    const expected = "ab" ++ @as([8]u8, @splat(0)) ++ "cd";
     try testing.expectEqualSlices(u8, expected, &back);
 }
 
@@ -499,7 +499,7 @@ test "file: length and setLength grow with zeros and shrink dropping the tail" {
     try expect_length(f, 16);
     var grown: [16]u8 = undefined;
     try f.readAtAll(io, &grown, 0);
-    try testing.expectEqualSlices(u8, "0123456789" ++ "\x00" ** 6, &grown);
+    try testing.expectEqualSlices(u8, "0123456789" ++ @as([6]u8, @splat(0)), &grown);
 
     try f.setLength(io, 4); // shrink
     try expect_length(f, 4);
@@ -512,7 +512,7 @@ test "file: length and setLength grow with zeros and shrink dropping the tail" {
     try f.setLength(io, 8); // regrow: shrunk bytes must not come back
     var regrown: [8]u8 = undefined;
     try f.readAtAll(io, &regrown, 0);
-    try testing.expectEqualSlices(u8, "0123" ++ "\x00" ** 4, &regrown);
+    try testing.expectEqualSlices(u8, "0123" ++ @as([4]u8, @splat(0)), &regrown);
 
     try f.setLength(io, 0);
     try expect_length(f, 0);
