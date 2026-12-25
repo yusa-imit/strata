@@ -8,6 +8,11 @@ All notable changes to this project are documented in this file. The format foll
 ## [Unreleased]
 
 ### Added
+- `kv.Db.free_list_state`: whether `open` found the free list sound, rebuilt it, or had to give it
+  up because the tree is damaged as well (`page/freelist_repair.zig`, ADR-0002 section 7).
+- For callers of the parts: `wal.segment.TailRule`, `Recovery.sync_log` (makes a log durable before
+  redo builds on it), `Checkpoint.adopt` (lets a reopened log finish a reclaim that a crash cut
+  short) and `PageManager.sync_writes` (one file sync, page 0 left as it is).
 - Read-ahead window in `wal.Reader` (`read_window_size`, 64 KiB, allocated once in `open`):
   sequential regular frames are served from memory, one positional read per window instead of
   two per frame, and no byte is read twice. Replaying a 1 GiB log drops from 5.2 s to 0.35 s
@@ -55,6 +60,36 @@ All notable changes to this project are documented in this file. The format foll
 - Migrated to Zig 0.17.1: `build.zig.zon` requires `minimum_zig_version = "0.17.1"`, so
   consumers need that compiler. No public declaration and no on-disk byte changes: databases
   written by the 0.16.0 and 0.17.1 builds are identical and each opens the other's.
+- `kv.Db` syncs the log twice per `put`, `delete` and batch: the page images, then the `commit`
+  frame. A lone 100 B put is about a third slower where a sync takes 60 µs, up to half on a disk
+  whose sync is all the cost; a batch of 100 is unchanged. See Fixed, KOZ-65.
+- `wal.segment.Options` and `wal.writer.Options` have a new field without a default, `tail_rule`:
+  `.every_frame` keeps the behaviour so far, `.commit_frames` is for logs whose batches end with
+  a `commit` frame.
+- `PageManager.allocate` and `ensure_page_count` no longer write page 0; the next `sync` (or
+  `close`) names the new pages. `AllocateError` and `FreeError` include the sync errors. A failed
+  sync is final for the `PageManager`.
+
+### Fixed
+Power cuts that keep only part of the unsynced writes. The file formats are unchanged: a
+database of the build before opens in this one, and back.
+- A `put` or batch in flight that reached the log only in part left a database that never opened
+  again (`ChecksumMismatch`). It is now cut off as the unfinished group it is, and damage to an
+  acknowledged group is still reported (KOZ-65).
+- A free list that reached the page file only in part made every write that needs a page fail
+  with `Corrupted`, for good. `open` now finds it and rebuilds it from the tree, leaked pages
+  included. `Db.free_list_state` says what `open` found (KOZ-66).
+- Page 0 could name pages beyond the end of the file, which `open` refuses. It now names a page
+  only once the length that covers it is durable (KOZ-68).
+- After a killed process, recovery built on log frames, and on a segment's name, that no sync had
+  covered: a power cut soon after could lose acknowledged writes or mix old and new pages. Both
+  are made durable first.
+- Deleting several log segments at one checkpoint could leave a hole in the log, which `open`
+  refuses. Each deletion is now durable before the next.
+- A checkpoint cut short before it deleted old segments could leave a full log, and the first
+  write after the next `open` then stopped on an assertion. That write now finishes the deletion.
+- A new log segment whose header never reached the disk made `open` fail when the file system
+  showed other bytes in its place.
 
 ### Docs
 - ADR-0005 kv layout v1: directory names, root = page 1, create and open order, a `commit`
@@ -64,6 +99,10 @@ All notable changes to this project are documented in this file. The format foll
 ### Tests
 - Replay onto the live page file after `free_at` trunk stamps (rule B), and a failing `free_at`
   in `release_frees` keeps ids queued without a double free.
+- A model of what a disk may hold after a power cut (`testing/power_cut.zig`, `Plan.disk` of
+  `FaultIo`): every sector, length and name since the last sync on its own. `kv_power_test.zig`
+  cuts scripts at every change, kills and restarts the process before the cut, and runs seeded
+  random rounds; every disk must open, hold what was acknowledged and take new writes.
 - One sealed crafted page per `Corrupted` branch of delete (`plan_merge`, `plan_level`) and the
   cursor (`next`, `prev`, step back, left sibling); cursor scans assert tree height 3 at 512 B.
 

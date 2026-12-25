@@ -263,8 +263,8 @@ fails, the writer latches. The tree then calls `pool.discardAll()`, because unlo
 must never reach disk while logged pages come back on replay, and the tree latches `Failed`.
 
 **Rule A: an allocation is durable before it is referenced.**
-- An id popped from the freelist goes into a frame only after `PageManager.sync` has made the
-  pop durable. This closes path (b).
+- An id popped from the freelist goes into a frame only after `PageManager.sync_writes` has made
+  the pop durable. This closes path (b).
 - The tree keeps a reserve of up to 2·`height_max` + 1 ids, refilled by `allocate` × k and
   then one sync.
 - Growth needs no sync, because redo grows the file (ADR-0003 §10).
@@ -439,7 +439,7 @@ id is rejected on review.
 **Costs.**
 - A logged op writes whole pages: high write amplification (plan Risks; gated unlogged).
 - Under logging, refilling the reserve costs one page-file sync. A crash leaks the reserved
-  ids, pending frees and orphan chains until a sweep exists.
+  ids, pending frees and orphan chains until the freelist is rebuilt (ADR-0002 §7).
 - A mid-node insert costs a memmove.
 - Keys are capped at 1024 B; values at 1 MiB.
 - 64 KiB trees stop at height 7, failing closed with `HeightLimit`.
@@ -470,7 +470,9 @@ id is rejected on review.
 1. **The refill sync (rule A).** Its cost shows up in the logged bench figure. A logged
    freelist would need a page-0 image path (ADR-0003 OQ2). Recommendation: keep rule A for v1.
 2. **Leaked pages.** v1 has no reclamation. Recommendation: a later `reclaim` that marks pages
-   reachable from `validate` in a gpa-sized bitmap and frees the rest.
+   reachable from `validate` in a gpa-sized bitmap and frees the rest. *Partly resolved:*
+   `Db.open` does exactly that when a power cut tore the freelist (ADR-0002 §7). There is no call
+   for it on a sound list yet.
 3. **Fill under sequential insert.** Even splits leave sequential inserts at 50% fill.
    Recommendation: an "append split" on the rightmost leaf, decided in the bench item. It is a
    writer policy and needs no format change.

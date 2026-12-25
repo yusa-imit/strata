@@ -199,6 +199,10 @@ Header decode order:
 5. A stored index different from the name's, a non-zero `reserved`, or `first_lsn` out of range
    → `Corrupted`.
 
+A file that ends with its header and fails step 3 or 4 because the checksum does not verify is
+`TornWrite`. The header is durable before the first frame is written (§2), so this file never
+held a frame: its creation was cut short, on a file system that published the length first.
+
 What the reader does with each result:
 - `Unwritten` or `TornWrite` is legal **only for the newest segment** (the highest index). It
   means the segment was being created at the crash. An `Unwritten` newest segment is absent: the
@@ -224,7 +228,7 @@ checkpoint (§10).
 | same, `s` not newest | go to `s + 1`; it needs `first_lsn == E`, else `Corrupted` |
 | `decode` succeeds | the `Frame`; advance to `X + 17 + len` |
 | intact but step 5 or 6 fails, anywhere | `Corrupted` |
-| not intact, `s` newest, not the seek target, no valid frame in look-ahead | `TornWrite` |
+| not intact, `s` newest, not the seek target, no proof in look-ahead | `TornWrite` |
 | not intact, any other case | `ChecksumMismatch` if step 4 failed, else `Corrupted` |
 
 - **`null` means only clean EOF.** That is the end of the newest segment, or zeros up to it.
@@ -233,12 +237,26 @@ checkpoint (§10).
 - **`TornWrite` is returned iff truncating at `E` is safe.** Recovery truncates on exactly this
   error. `ChecksumMismatch` and `Corrupted` are never truncated. A torn write cannot produce
   them, because rotation syncs a segment before its successor exists (§9).
+- **Proof.** An intact frame behind a damaged one proves damage only if it was written after the
+  damaged one was durable. Nothing orders two frames written before one sync: a power cut may keep
+  the later one and lose the earlier one, and neither was acknowledged. Which frames prove it is
+  what the log promises its caller, `Options.tail_rule`:
+  - `every_frame`: each frame may be acknowledged on its own, so any intact frame counts. The
+    state above is then reported, not truncated (see Costs).
+  - `commit_frames`: only what a `commit` or `checkpoint` frame closes is acknowledged. The writer
+    makes every earlier frame durable before it writes such a frame (§9), so only those two
+    types count. It also makes that frame durable before the next one, so one more state counts:
+    the damaged frame was such a frame itself (two of its length, LSN and type still say so), and
+    an intact frame of any type starts right behind it. `kv.Db` uses this rule.
+
+  The rule is not stored in the log. It has no default: the wrong one either refuses a log that a
+  power cut left whole, or cuts off acknowledged frames.
 - **Look-ahead.** The scan covers every offset `Y` in `(X, N − 17]` of the newest segment. A
-  valid frame is found when the stored `lsn` at `Y + 8` equals `lsn_at(s, Y)` and
-  `intact(Y, lsn_at(s, Y))` holds. The bound is the segment length, `≤ segment_bytes_limit`. The
-  filter costs one `u64` compare per offset, and the CRC runs only on LSN matches. The scan runs
-  only on the failure path, at most once per open. Covering the rest of the segment, rather than
-  one frame, also catches a damaged run of several small frames.
+  proof is found when the stored `lsn` at `Y + 8` equals `lsn_at(s, Y)`, the type counts under the
+  rule, and `intact(Y, lsn_at(s, Y))` holds. The bound is the segment length,
+  `≤ segment_bytes_limit`. The filter costs one `u64` compare per offset, and the CRC runs only on
+  LSN matches. The scan runs only on the failure path, at most once per open. Covering the rest of
+  the segment, rather than one frame, also catches a damaged run of several small frames.
 
 ### 9. Durability: what "committed" means
 
@@ -255,6 +273,14 @@ checkpoint (§10).
 **Atomicity.** The atomic unit is one frame. There is no commit record. Recovery returns a prefix
 of the appended frames. Every committed frame is in it, and any intact frame on disk is in it,
 committed or not. There are never holes: a hole fails as in §8.
+
+**Commit points.** Under `commit_frames`, `append` of a `commit` or `checkpoint` frame first syncs
+what is pending, and so does `append` of the frame after one (nothing is pending there when the
+caller committed the group). So a group costs two syncs: one for its frames, one for the frame
+that closes it. In return the disk tells the two cases apart. No commit point behind the damage:
+the group was never acknowledged, and it goes. A commit point behind it: the group had reached
+the disk and was damaged there, and that is reported. One sync for both leaves the two cases byte
+for byte the same (KOZ-65).
 
 **Failed sync.** A failed `sync` never advances `durable_lsn` and is **never retried**: the
 kernel may already have dropped the dirty pages (fsyncgate). The writer latches the error until
@@ -287,9 +313,10 @@ room for them.
 **Checkpoint (item 10).**
 1. Commit a `checkpoint` frame at LSN `C`.
 2. `flushAll`.
-3. Sync the pages.
+3. Sync the pages, which makes the length of the file durable too.
 4. Set the file-header `wal_lsn = C` (ADR-0002 §5; this ADR fixes its meaning: the LSN of the
-   checkpoint frame recovery starts from, 0 = none).
+   checkpoint frame recovery starts from, 0 = none). The same write names every page of the file
+   (ADR-0002 §7).
 5. Sync.
 
 **Recovery.**
@@ -300,6 +327,11 @@ room for them.
   - a torn frame: `setLength(offset of E)`, then `sync`;
   - a torn newest header: delete the file, then sync the directory.
 - A crash during truncation re-creates the same torn state, so recovery is idempotent.
+- **The log is durable before redo builds on it.** A process that was killed leaves frames that
+  every reader sees and no sync covers, and a segment whose name may not be durable. A page
+  written from such a frame would outlive it in a power cut, and later frames would reuse its
+  LSN. So `Recovery.sync_log` runs before the pass that redoes pages, and `Writer.init` syncs the
+  directory as well as the newest segment.
 
 **Idempotent redo.** An `Apply` target applies a frame iff `frame.lsn > target.lsn`.
 - `PageRedo` writes a `page_image` when the page fails to decode with any `DecodeError`, or when
@@ -310,8 +342,10 @@ room for them.
 
 **Reclaim.** Segment `k` may be deleted iff `k` is not the newest and `(k+1).first_lsn ≤ R`,
 which means every frame in `k` has LSN below the redo start. Deletion goes in ascending order,
-followed by one directory sync. A crash part-way leaves a gap only below `R`'s segment, which §8
-ignores. The active segment is never deleted.
+with a directory sync after each one: names persist in no order between two syncs, and a hole in
+the indices is `Corrupted` for the reader. The active segment is never deleted. A reclaim that a
+crash cut short is finished by a later one: `Checkpoint.adopt` takes over the start that
+recovery used.
 
 ### 11. Golden bytes: segment 1 with two frames (72 bytes)
 
@@ -405,17 +439,17 @@ partial newest header (then `platform.sync_dir`, which closes Open question 4); 
 newest segments are left to the writer. Repairs run after the whole log was read, so an `Apply`
 error leaves the log untouched.
 
-`Writer` (item 5, `src/wal/writer.zig`) takes `Options { segments_max, sync_policy,
+`Writer` (item 5, `src/wal/writer.zig`) takes `Options { segments_max, sync_policy, tail_rule,
 segment_bytes_max }` and exposes `init(target, io, gpa, dir, options)`, `append(io, type, payload)
 -> Lsn`, `sync(io)`, `position()`, `deinit(io, gpa)` and `check_invariants()`, plus the fields
 `next_lsn`, `last_lsn` and `durable_lsn` (inclusive: the LSN of the last durable frame). `init`
 reads the log through `Reader`: `TornWrite` becomes `error.RecoveryRequired`, a newest segment
 that is `Unwritten` is deleted and created again at the end LSN of its predecessor, and one with
 a partial non-zero header is `RecoveryRequired`. Frames read back may never have been synced, so
-`init` of a non-empty log syncs the newest segment once (not under `.none`) before `durable_lsn`
-becomes the last LSN read; a failing sync fails `init`. `append` returns `PayloadTooLarge`,
-`InvalidFrame`, `LsnExhausted` (a frame may not end at `2^63`), `SegmentLimit` or
-`SegmentIndexExhausted` without side effects, and latches the writer (`Failed`) on any I/O
+`init` of a non-empty log syncs the newest segment and the directory once (not under `.none`)
+before `durable_lsn` becomes the last LSN read; a failing sync fails `init`. `append` returns
+`PayloadTooLarge`, `InvalidFrame`, `LsnExhausted` (a frame may not end at `2^63`), `SegmentLimit`
+or `SegmentIndexExhausted` without side effects, and latches the writer (`Failed`) on any I/O
 error after validation, as section 9 requires for a failed sync. A non-newest
 segment whose header `first_lsn` does not grow, or lies beyond the previous file's bytes, is
 `Corrupted` at `open`; the exact `first_lsn == end LSN of the previous frames` rule is checked
@@ -434,6 +468,9 @@ when `next` crosses the boundary, because a zero tail hides the end until then.
 | Counter LSN | No O(1) seek, and the expected LSN after a damaged frame is unknown (§5). |
 | LSN implied, not stored | Saves 8 B, but the look-ahead then needs a CRC per offset. |
 | Per-frame "durable hint" | Turns a reordered unsynced write into a truncation instead of `Corrupted`, but silently drops a rotted last synced batch. Safety first. |
+| Treat a damaged last group as torn, one sync per group | Same: a rotted acknowledged group is dropped without a word. |
+| A checksum per sector in the commit frame, one sync per group | Tells a sector that never arrived from a rotted one only if the missing one reads as zero, which no device promises. |
+| An "acknowledged" frame written after the sync, never synced | One sync per group, and damage is told apart as soon as that frame reaches the disk by itself. Until then a rotted last group is dropped silently, and a new frame type is needed. An option if the second sync proves too slow. |
 
 ## Consequences
 
@@ -450,11 +487,18 @@ table above without a `format_version` bump is rejected on review.
 - 17 B per frame. LSNs double as byte accounting.
 
 **Costs.**
-- A segment can sustain a reordered crash: a later unsynced frame persists and an earlier one
-  does not. That state is reported as `Corrupted`, not truncated. It fails closed: the cost is
-  availability, never silent loss. `CrashSink` does not model it.
+- Under `every_frame`, a segment can sustain a reordered crash: a later unsynced frame persists
+  and an earlier one does not. That state is reported as `Corrupted`, not truncated. It fails
+  closed: the cost is availability, never silent loss. A caller that syncs several frames at once
+  avoids it by closing each batch with a `commit` frame under `commit_frames`.
+- `commit_frames` costs a second sync per group. A lone 100 B put into `kv.Db` drops by about a
+  third where a sync takes 60 µs, and by up to half where the sync is all there is. A batch of
+  100 does not change measurably.
 - Damage to the last frames with nothing valid after them cannot be told apart from a torn write,
-  so it is truncated. This ambiguity is irreducible, and it is limited to the tail.
+  so it is truncated. This ambiguity is irreducible, and it is limited to the tail: one frame, or
+  under `commit_frames` the commit frame of the last group, which takes its group with it. If
+  the log goes on behind that commit frame, the loss needs damage to the frames next to it too:
+  its own damage alone is reported.
 - Records are capped at 1 MiB in v1, and a multi-frame operation is not atomic (Open question 1).
 
 **Per item.**
