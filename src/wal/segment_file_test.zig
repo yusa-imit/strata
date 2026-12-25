@@ -217,9 +217,40 @@ test "segment: a foreign file under a segment name is Corrupted" {
     try expect_open_error(error.Corrupted, tmp.dir, 2); // a page file, magic STRA, is not STWL
     try expect_open_error(error.Corrupted, tmp.dir, 2); // and the lock was released each time
 
-    const ones: [header_size]u8 = @splat(0xff);
+    const ones: [header_size + 1]u8 = @splat(0xff);
     try put_file(tmp.dir, 3, &ones, ones.len);
     try expect_open_error(error.Corrupted, tmp.dir, 3);
+}
+
+test "segment: a file that is all header and does not verify is TornWrite" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    const seg = try Segment.create(io, tmp.dir, 1, 1, opts(.none));
+    seg.close(io);
+    const raw = try raw_open(tmp.dir, 1);
+    defer raw.close(io);
+
+    var image: [header_size]u8 = undefined;
+    try raw.readAtAll(io, &image, 0);
+    for (0..header_size) |byte| { // No frame can be behind it: a creation cut short.
+        image[byte] ^= 0x10;
+        try raw.writeAtAll(io, &image, 0);
+        try expect_open_error(error.TornWrite, tmp.dir, 1);
+        image[byte] ^= 0x10;
+    }
+    var fields = fx.canonical(1, 1);
+    fields.reserved = 1;
+    try raw.writeAtAll(io, &fx.forge(fields, 1), 0); // Written whole, and wrong by rule.
+    try expect_open_error(error.Corrupted, tmp.dir, 1);
+    s.encode_header(&image, .{ .index = 1, .first_lsn = 1 });
+    try raw.writeAtAll(io, &image, 0);
+    try expect_open_ok(tmp.dir, 1, 1);
+    try raw.writeAtAll(io, "x", header_size); // One byte more: damage, whatever it is.
+    image[0] ^= 0x10;
+    try raw.writeAtAll(io, &image, 0);
+    try expect_open_error(error.Corrupted, tmp.dir, 1);
 }
 
 test "segment: zero-length, all-zero and short files are Unwritten or TornWrite" {
@@ -297,8 +328,8 @@ test "segment: a renamed segment is a ChecksumMismatch, never an accepted open" 
     const raw = try raw_open(tmp.dir, 1);
     defer raw.close(io);
 
-    var copy: [header_size]u8 = undefined;
-    try raw.readAtAll(io, &copy, 0);
+    var copy: [header_size + 1]u8 = @splat(1); // Longer than a header: it held something.
+    try raw.readAtAll(io, copy[0..header_size], 0);
     for ([_]u32{ 2, 3, 0x10000, 0x80000001, 0xffffffff }) |other| {
         try put_file(tmp.dir, other, &copy, copy.len);
         try expect_open_error(error.ChecksumMismatch, tmp.dir, other);

@@ -112,6 +112,40 @@ pub const Recovery = struct {
         assert(outcome.last_lsn < frame.lsn_limit);
         return .{ .last_lsn = outcome.last_lsn };
     }
+
+    /// Makes the log in `dir` durable as it stands: the frames of the newest segment, the only
+    /// ones a writer may have left unsynced, and the names of all of them. Call it between
+    /// `replay` into a target that only reads and one that makes durable changes (page redo): a
+    /// process that was killed leaves frames that every reader sees and a power cut still takes
+    /// away, and a page must never outlive the frame it came from. A no-op for an empty log and
+    /// for `SyncPolicy.none`. Errors as for `replay`.
+    pub fn sync_log(
+        io: Io,
+        gpa: Allocator,
+        dir: Io.Dir,
+        options: segment.Options,
+    ) ReplayError!void {
+        assert(options.segments_max >= 1);
+        assert(dir.handle >= 0);
+        if (options.sync_policy == .none) return;
+        const index = index: {
+            var rd: reader.Reader = undefined;
+            try reader.Reader.open(&rd, io, gpa, dir, options);
+            defer rd.deinit(io, gpa); // Its lock is released before the segment is opened.
+
+            if (rd.live_count == 0) return;
+            break :index rd.entries[rd.live_count - 1].index;
+        };
+        const seg = segment.Segment.open(io, dir, index, options) catch |err| switch (err) {
+            // Its header was whole a moment ago: a change since is damage.
+            error.Unwritten, error.TornWrite => return error.Corrupted,
+            else => |other| return other,
+        };
+        defer seg.close(io);
+
+        try seg.sync(io);
+        try platform.sync_dir(io, dir);
+    }
 };
 
 /// Reads the whole log, applying from `from_lsn`; changes nothing on disk.

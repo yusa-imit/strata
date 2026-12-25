@@ -76,11 +76,40 @@ comptime {
     assert(@as(u64, scan_chunk_count_max) * scan_chunk_size == segment_bytes_limit);
 }
 
+/// What a log promises its caller, and so what an intact frame proves about a damaged one
+/// before it (ADR-0003 section 8). One log keeps one rule for life: the writer orders its syncs
+/// by it and the reader judges a damaged tail by it.
+pub const TailRule = enum {
+    /// Every frame may have been acknowledged on its own, so any intact frame after a damaged
+    /// one makes that damage: the reader reports it. A power cut that kept a later frame of an
+    /// unfinished sync and lost an earlier one looks the same and is reported too.
+    every_frame,
+    /// Only what a `commit` or `checkpoint` frame closes was ever acknowledged. The writer makes
+    /// every earlier frame durable before it writes such a frame, so an intact one proves that
+    /// a damaged frame before it had reached the disk: that is damage. It also makes such a
+    /// frame durable before the next one, so a damaged one with an intact frame right behind it
+    /// is damage too. Otherwise the frames from the damaged one on are an unfinished group, a
+    /// torn tail.
+    commit_frames,
+
+    /// True when an intact frame of this type proves that every frame before it was durable.
+    pub fn proves(self: TailRule, frame_type: frame.Type) bool {
+        assert(@typeInfo(TailRule).@"enum".field_names.len == 2);
+        return switch (self) {
+            .every_frame => true,
+            .commit_frames => frame_type == .commit or frame_type == .checkpoint,
+        };
+    }
+};
+
 pub const Options = struct {
     /// Most live segments a log may hold, at least 1 (ADR-0003 section 1).
     segments_max: u32,
     /// Carried by every segment `File`; one `durable_lsn` must mean one thing (section 9).
     sync_policy: file.SyncPolicy,
+    /// Which damage is a torn tail (section 8). No default: the wrong one either refuses a log
+    /// that a power cut left whole, or cuts off acknowledged frames.
+    tail_rule: TailRule,
 };
 
 pub const Header = struct { index: u32, first_lsn: Lsn };
@@ -265,7 +294,10 @@ pub fn zero_from(io: Io, handle: file.File, from: u64, len: u64) ReadExactError!
 
 /// Section 8 header decode of the open, locked `handle`: the length rule of section 9, the
 /// first `min(length, 24)` bytes through `decode_header`, and for `Unwritten` the check that
-/// the rest of the file is zero too (anything else there is `Corrupted`).
+/// the rest of the file is zero too (anything else there is `Corrupted`). A header that does
+/// not verify in a file that ends with it is `TornWrite`, like a header cut short: the header is
+/// durable before the first frame is written, so this file never held one, and some file systems
+/// publish a new length before the bytes.
 fn read_header(io: Io, handle: file.File, index: u32) ReadHeaderError!Header {
     assert(index >= 1);
     const len = try handle.length(io);
@@ -278,7 +310,13 @@ fn read_header(io: Io, handle: file.File, index: u32) ReadHeaderError!Header {
             if (!try zero_from(io, handle, prefix_len, len)) return error.Corrupted;
             return error.Unwritten;
         },
-        error.TornWrite, error.ChecksumMismatch, error.Corrupted => return err,
+        error.TornWrite => return err,
+        error.ChecksumMismatch, error.Corrupted => {
+            if (len > segment_header_size) return err;
+            const sum = header_checksum(&prefix, index);
+            const verifies = get(u32, &prefix, offset_checksum) == sum;
+            return if (verifies) err else error.TornWrite; // Else written whole: wrong by rule.
+        },
     };
 }
 

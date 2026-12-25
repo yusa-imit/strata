@@ -27,6 +27,11 @@
 //! files already open through the wrapper are modeled; file creation, deletion and directory
 //! entries are not. Without a `Durable`, `crash()` does nothing.
 //!
+//! Power cut mode (`Plan.disk`): every write, resize, create, delete and sync is told to a
+//! `power_cut.Disk`, which models what a disk may hold after a cut and decides when the power
+//! goes off; from then on each of them fails without reaching the inner `Io`. A sync only reaches
+//! the model. Use it alone, not with `durable` or a write fault.
+//!
 //! Allocation: none, ever. Ownership: nothing is owned; the inner `Io` is borrowed and must
 //! outlive the wrapper. The `FaultIo` is initialised in place and must not move afterwards,
 //! because the wrapped `Io` points into it. Not thread-safe: counters are plain integers, so
@@ -38,6 +43,7 @@ const Io = std.Io;
 const File = std.Io.File;
 const Dir = std.Io.Dir;
 const durable_mod = @import("durable.zig");
+const power_cut = @import("power_cut.zig");
 
 /// What a faulted positional call does.
 pub const Fault = union(enum) {
@@ -65,6 +71,9 @@ pub const Plan = struct {
     delete_fail_after: ?u32 = null,
     /// Undo log for durable mode; null records nothing. Must outlive the `FaultIo`.
     durable: ?*durable_mod.Durable = null,
+    /// Model of what a power cut may leave (`power_cut.zig`); null models nothing. Must outlive
+    /// the `FaultIo`.
+    disk: ?*power_cut.Disk = null,
 };
 
 /// A fault-injecting `Io` wrapper; see the file header for what is faulted and forwarded.
@@ -198,7 +207,14 @@ fn forward_dir_create_file(
 ) File.OpenError!File {
     const self = self_of(userdata);
     assert(sub_path.len > 0);
-    return self.inner.vtable.dirCreateFile(self.inner.userdata, dir, sub_path, options);
+    if (self.plan.disk) |disk| {
+        if (!disk.admit()) return error.NoSpaceLeft;
+    }
+    const file = try self.inner.vtable.dirCreateFile(self.inner.userdata, dir, sub_path, options);
+    if (self.plan.disk) |disk| {
+        disk.created(inode_of(self.inner, dir_as_file(dir)), sub_path, inode_of(self.inner, file));
+    }
+    return file;
 }
 
 fn forward_dir_open_file(
@@ -239,7 +255,28 @@ fn forward_dir_delete_file(
     if (self.plan.delete_fail_after) |after| {
         if (index >= after) return error.AccessDenied;
     }
-    return self.inner.vtable.dirDeleteFile(self.inner.userdata, dir, sub_path);
+    const disk = self.plan.disk orelse {
+        return self.inner.vtable.dirDeleteFile(self.inner.userdata, dir, sub_path);
+    };
+    if (!disk.admit()) return error.AccessDenied;
+    try self.inner.vtable.dirDeleteFile(self.inner.userdata, dir, sub_path);
+    disk.deleted(inode_of(self.inner, dir_as_file(dir)), sub_path);
+}
+
+/// A directory handle seen as a file, which is how `file.platform.sync_dir` syncs one.
+fn dir_as_file(dir: Dir) File {
+    assert(@sizeOf(@TypeOf(dir.handle)) == @sizeOf(std.posix.fd_t));
+    const file: File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    assert(file.handle == dir.handle);
+    return file;
+}
+
+/// The identity of an open file or directory; 0, which is no file's, when `stat` fails.
+fn inode_of(inner: Io, file: File) File.INode {
+    assert(inner.vtable != Io.failing.vtable);
+    const stat = file.stat(inner) catch return 0;
+    assert(stat.kind == .file or stat.kind == .directory);
+    return stat.inode;
 }
 
 fn forward_file_close(userdata: ?*anyopaque, files: []const File) void {
@@ -262,6 +299,10 @@ fn sync_file(userdata: ?*anyopaque, file: File) File.SyncError!void {
     if (self.plan.sync_fail_after) |after| {
         if (index >= after) return error.InputOutput;
     }
+    if (self.plan.disk) |disk| { // The model alone says what is durable: no real sync.
+        if (!disk.admit()) return error.InputOutput;
+        return disk.synced(inode_of(self.inner, file));
+    }
     try self.inner.vtable.fileSync(self.inner.userdata, file);
     if (self.plan.durable) |durable| durable.drop_file(file); // Durable now; a failure kept them.
 }
@@ -281,7 +322,11 @@ fn forward_file_set_length(
     const self = self_of(userdata);
     assert(self.inner.vtable.fileSetLength != forward_file_set_length);
     assert(self.inner.userdata != userdata); // Forward the inner userdata, never ours.
-    return self.inner.vtable.fileSetLength(self.inner.userdata, file, length);
+    if (self.plan.disk) |disk| {
+        if (!disk.admit()) return error.InputOutput;
+    }
+    try self.inner.vtable.fileSetLength(self.inner.userdata, file, length);
+    if (self.plan.disk) |disk| disk.resized(inode_of(self.inner, file), length);
 }
 
 fn forward_file_stat(userdata: ?*anyopaque, file: File) File.StatError!File.Stat {
@@ -380,7 +425,10 @@ fn write_positional(
     switch (fault) {
         .none => {
             try capture_pre_image(self, file, offset, write_len(header, data, splat));
-            return vtable.fileWritePositional(
+            if (self.plan.disk) |disk| {
+                if (!disk.admit()) return error.InputOutput;
+            }
+            const written = try vtable.fileWritePositional(
                 self.inner.userdata,
                 file,
                 header,
@@ -388,10 +436,15 @@ fn write_positional(
                 splat,
                 offset,
             );
+            if (self.plan.disk) |disk| {
+                disk.wrote(inode_of(self.inner, file), offset, header, data, written);
+            }
+            return written;
         },
         .zero => return 0,
         .canceled => return error.Canceled,
         .short => |cap| {
+            assert(self.plan.disk == null); // One fault model at a time.
             // Forward only the first non-empty piece, trimmed to the cap: a legal short write
             // that never has to split a splat.
             const piece = write_piece(header, data, splat, cap);

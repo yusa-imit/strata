@@ -68,7 +68,7 @@ test "writer: a failing sync leaves durable_lsn unchanged and latches the writer
     try testing.expectEqual(@as(Lsn, 47), try fx.append_ok(&w, pa));
 }
 
-test "writer: init of a non-empty log syncs its tail once before it calls frames durable" {
+test "writer: init of a non-empty log syncs its tail and its names before it calls it durable" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     {
@@ -98,7 +98,7 @@ test "writer: init of a non-empty log syncs its tail once before it calls frames
         defer w.deinit(testing.io, testing.allocator);
 
         w.check_invariants();
-        try testing.expectEqual(@as(u32, 1), counting.sync_calls);
+        try testing.expectEqual(@as(u32, 2), counting.sync_calls); // The segment, the directory.
         try testing.expectEqual(@as(Lsn, 1), w.durable_lsn);
     }
     var none: fault_io.FaultIo = undefined; // `.none` never syncs, so it never faults.

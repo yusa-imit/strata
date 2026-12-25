@@ -283,7 +283,11 @@ test "limits: index_next steps by one and stops at segments_max live segments" {
     try testing.expectError(error.SegmentLimit, s.index_next(99, 8, options));
     try testing.expectError(error.SegmentLimit, s.index_next(99, 9, options));
     try testing.expectError(error.SegmentLimit, s.index_next(1, 8, options));
-    const one: s.Options = .{ .segments_max = 1, .sync_policy = .none };
+    const one: s.Options = .{
+        .segments_max = 1,
+        .sync_policy = .none,
+        .tail_rule = .every_frame,
+    };
     try testing.expectError(error.SegmentLimit, s.index_next(1, 1, one));
 }
 
@@ -302,6 +306,10 @@ test "limits: live_count_check allows up to segments_max and no more" {
     try s.live_count_check(8, options);
     try testing.expectError(error.SegmentLimit, s.live_count_check(9, options));
     try testing.expectError(error.SegmentLimit, s.live_count_check(0xffffffff, options));
-    const big: s.Options = .{ .segments_max = 0xffffffff, .sync_policy = .none };
+    const big: s.Options = .{
+        .segments_max = 0xffffffff,
+        .sync_policy = .none,
+        .tail_rule = .every_frame,
+    };
     try s.live_count_check(0xffffffff, big);
 }

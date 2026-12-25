@@ -136,6 +136,7 @@ fn writer_options(
     return .{
         .segments_max = segments_for(bytes, segment_bytes),
         .sync_policy = policy,
+        .tail_rule = .every_frame,
         .segment_bytes_max = segment_bytes,
     };
 }
@@ -247,6 +248,7 @@ pub fn replay_run(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, options: Options)
         .segment_options = .{
             .segments_max = wopts.segments_max,
             .sync_policy = .none,
+            .tail_rule = wopts.tail_rule,
         },
     });
     const elapsed_ns: u64 = @intCast(start.untilNow(io).raw.nanoseconds);

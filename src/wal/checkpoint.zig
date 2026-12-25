@@ -7,27 +7,32 @@
 //! be reordered by the OS (writes persist in order only across a sync):
 //!   1. append a `checkpoint` frame at LSN `C` with `redo_lsn = C` and `Writer.commit` it;
 //!   2. raise the pool's WAL bound to `C` (nothing logged is gated) and `flushAll`;
-//!   3. `PageManager.sync`: every page written in step 2 is durable;
-//!   4. `PageManager.set_wal_lsn(C)`: page 0 now names the checkpoint frame;
+//!   3. `PageManager.sync_writes`: every page written in step 2 is durable, and so is the
+//!      length of the file;
+//!   4. `PageManager.set_wal_lsn(C)`: page 0 now names the checkpoint frame and every page;
 //!   5. `PageManager.sync`: the new `wal_lsn` is durable.
 //! A crash or error anywhere recovers from the old or the new `wal_lsn`: before step 5 returns
 //! the file header holds either, both name an intact `checkpoint` frame (or 0), and every page
 //! the new start relies on was synced in step 3. Honest limit: step 4 rewrites page 0 in one
 //! write, which is not atomic above 512 B (ADR-0002 section 6: only a sector write is). The old
-//! and the new image differ only in `wal_lsn` (byte 40) and the checksum, both inside the first
-//! 512 B, and are zero after byte 48, so if the device writes that first sector atomically a
-//! torn write leaves exactly the old or the new page 0 at every page size. Without that
-//! guarantee a torn page 0 is `ChecksumMismatch` on `PageManager.open`, a typed error and not a
-//! silent wrong start, but the page file is then unopenable (ADR-0003 open question 6).
-//! `Checkpoint.stage` is the last step that completed, for diagnostics and tests. Reclaim
-//! follows (`reclaim`): segment `k` is deleted iff it is not the newest and
-//! `(k+1).first_lsn <= C`, ascending, then one directory sync (skipped under
-//! `SyncPolicy.none`). The active segment is never deleted. `Writer.live_count`
-//! is lowered through `Writer.segments_reclaimed` after each delete, so a failure part-way keeps
-//! it true; a failed reclaim leaves a complete checkpoint, and `reclaim` may be called again.
-//! `reclaim` deletes only below `reclaim_lsn`, the checkpoint whose step 5 returned; after a
-//! `run` that failed earlier it is `NotCheckpointed` (or the previous completed checkpoint), so
-//! it can never delete what the durable `wal_lsn` still needs.
+//! and the new image differ only in `wal_lsn` (byte 40), the page count and the checksum, all
+//! inside the first 512 B, and are zero after byte 48, so if the device writes that first sector
+//! atomically a torn write leaves exactly the old or the new page 0 at every page size. Without
+//! that guarantee a torn page 0 is `ChecksumMismatch` on `PageManager.open`, a typed error and
+//! not a silent wrong start, but the page file is then unopenable (ADR-0003 open question 6).
+//! `Checkpoint.stage` is the last step that completed, for diagnostics and tests.
+//!
+//! Reclaim follows (`reclaim`): segment `k` is deleted iff it is not the newest and
+//! `(k+1).first_lsn <= C`, ascending, with a directory sync after each deletion (skipped under
+//! `SyncPolicy.none`): nothing orders two unsynced deletions, and a power cut that kept the
+//! later one and lost the earlier one would leave a hole that no log may have. The active
+//! segment is never deleted. `Writer.live_count` is lowered through `Writer.segments_reclaimed`
+//! after each delete, so a failure part-way keeps it true; a failed reclaim leaves a complete
+//! checkpoint, and `reclaim` may be called again. `reclaim` deletes only below `reclaim_lsn`,
+//! the checkpoint whose step 5 returned; after a `run` that failed earlier it is
+//! `NotCheckpointed` (or the previous completed checkpoint), so it can never delete what the
+//! durable `wal_lsn` still needs. After a reopen, `adopt` hands it the checkpoint recovery
+//! started from, so a reclaim that a crash cut short can be finished.
 //!
 //! Caller contract (asserted or typed): every frame appended before `run` has been applied to
 //! the pool (or the page file) and no dirty page has an lsn above the log (`PagesAheadOfLog`,
@@ -137,6 +142,20 @@ pub const Checkpoint = struct {
         target.check_invariants();
     }
 
+    /// Takes over the checkpoint a reopened page file names: its durable `wal_lsn` starts
+    /// recovery at `redo_lsn` (what `redo_start` returned, not 0). A crash may have cut that
+    /// checkpoint's `reclaim` short; from here on `reclaim` may finish it. Call it once, before
+    /// any `run`.
+    pub fn adopt(self: *Checkpoint, redo_lsn: Lsn) void {
+        assert(self.stage == .idle);
+        assert(self.redo_lsn == 0);
+        assert(redo_lsn >= frame.lsn_first);
+        assert(redo_lsn <= self.pages.wal_lsn);
+        self.redo_lsn = redo_lsn;
+        self.reclaim_lsn = redo_lsn;
+        self.check_invariants();
+    }
+
     /// Runs the five steps, then `reclaim`; see the file header. Errors come from the step that
     /// failed (`stage` says which one completed last); the writer is latched by a failed step 1
     /// as usual, and a failure in steps 2 to 5 leaves a committed checkpoint frame that no
@@ -162,7 +181,7 @@ pub const Checkpoint = struct {
         if (self.pool.dirty_count != 0) return error.PagesAheadOfLog;
         self.stage = .flushed;
 
-        try self.pages.sync(io);
+        try self.pages.sync_writes(io); // Step 4 writes page 0, the page count included.
         self.stage = .pages_synced;
         try self.pages.set_wal_lsn(io, lsn_c);
         self.stage = .header_set;
@@ -176,7 +195,9 @@ pub const Checkpoint = struct {
     }
 
     /// Deletes the segments wholly below the last *completed* checkpoint (`reclaim_lsn`), oldest
-    /// first, never the newest, and syncs the directory once. Returns how many were deleted.
+    /// first, never the newest, and syncs the directory after each one: a power cut may keep one
+    /// deletion and lose an earlier one, and a log with a hole in it does not open. Returns how
+    /// many were deleted.
     /// `NotCheckpointed` (nothing deleted) when no checkpoint of this value has finished its
     /// fifth step: a `run` that failed earlier leaves the durable `wal_lsn` at an older start,
     /// which still needs those segments. May be called again after an error (it continues where
@@ -195,14 +216,22 @@ pub const Checkpoint = struct {
             log.segments_reclaimed(1);
             self.dir_dirty = true;
             deleted += 1;
+            try self.sync_names(io);
         }
-        if (self.dir_dirty and log.options.sync_policy != .none) {
-            try platform.sync_dir(io, log.dir);
-        }
-        self.dir_dirty = false;
+        try self.sync_names(io); // A deletion an earlier call could not sync.
         self.stage = .reclaimed;
         assert(log.live_count >= 1);
         return deleted;
+    }
+
+    /// Makes a deletion durable, unless none is pending or the policy is `.none`.
+    fn sync_names(self: *Checkpoint, io: Io) file.SyncError!void {
+        assert(self.reclaim_lsn != 0);
+        assert(self.log.live_count >= 1);
+        if (self.dir_dirty and self.log.options.sync_policy != .none) {
+            try platform.sync_dir(io, self.log.dir);
+        }
+        self.dir_dirty = false;
     }
 
     /// The first LSN of live segment `index`: from the writer for the current one (which it
@@ -214,6 +243,7 @@ pub const Checkpoint = struct {
         const seg_options: segment.Options = .{
             .segments_max = self.log.options.segments_max,
             .sync_policy = self.log.options.sync_policy,
+            .tail_rule = self.log.options.tail_rule,
         };
         const seg = try segment.Segment.open(io, self.log.dir, index, seg_options);
         defer seg.close(io);

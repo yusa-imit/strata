@@ -22,7 +22,7 @@ test "ensure_page_count: grows to the count, pages read unwritten, reopen sees i
         try testing.expectEqual(@as(u32, 5), pm.page_count);
         try testing.expectEqual(@as(u64, size) * 5, try pm.file.length(testing.io));
         try fx.expect_read_error(&pm, 4, error.Unwritten);
-        try fx.expect_page0_intact(&pm, 5);
+        try fx.expect_page0_intact(&pm, 1); // Not before the length is durable.
         pm.close(testing.io);
 
         try fx.expect_open_ok(tmp.dir, "g.db", size, 5);
@@ -82,7 +82,7 @@ test "ensure_page_count: the freelist survives growth and still serves allocate 
     assert(header.page_size_valid(pm.page_size));
 }
 
-test "ensure_page_count: a failed page-0 write leaves page_count and page 0 as they were" {
+test "ensure_page_count: a failed page-0 write leaves page 0 as it was, a later sync names all" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -91,13 +91,14 @@ test "ensure_page_count: a failed page-0 write leaves page_count and page 0 as t
     defer pm.close(testing.io);
 
     try pm.ensure_page_count(testing.io, 3);
+    try pm.sync(testing.io);
     var fio: fault_io.FaultIo = undefined;
     const plan: fault_io.Plan = .{ .write = .canceled, .read = .none, .after_calls = 0 };
     fault_io.FaultIo.init(&fio, testing.io, plan);
-    // The space is reserved before page 0 is written, so the file may be longer afterwards.
-    try testing.expectError(error.Canceled, pm.ensure_page_count(fio.io(), 9));
-    try testing.expectEqual(@as(u32, 3), pm.page_count);
+    try pm.ensure_page_count(fio.io(), 9); // Writes nothing.
+    try testing.expectError(error.Canceled, pm.sync(fio.io()));
+    try testing.expectEqual(@as(u32, 9), pm.page_count);
     try fx.expect_page0_intact(&pm, 3);
-    try pm.ensure_page_count(testing.io, 9); // The retry succeeds.
+    try pm.sync(testing.io); // The retry succeeds.
     try fx.expect_page0_intact(&pm, 9);
 }

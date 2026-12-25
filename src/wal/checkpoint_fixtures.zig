@@ -75,7 +75,7 @@ fn initial_seed(id: u32) u32 {
 pub fn seg_options(segments_max: u32, policy: file_mod.SyncPolicy) segment.Options {
     assert(segments_max >= 1);
     assert(segments_max < segment.segment_index_max);
-    return .{ .segments_max = segments_max, .sync_policy = policy };
+    return .{ .segments_max = segments_max, .sync_policy = policy, .tail_rule = .every_frame };
 }
 
 /// Initialised in place: `pool` and `cp` point at `pm` and `log`.

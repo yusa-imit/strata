@@ -17,6 +17,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const header = @import("../page/header.zig");
 const manager = @import("../page/manager.zig");
+const fault_io = @import("../testing/fault_io.zig");
 const fx = @import("db_fixtures.zig");
 
 const Db = fx.Db;
@@ -178,6 +179,62 @@ test "recover: after a checkpoint replay starts at it and the older segments are
         const got = (try rec.get(fx.key_of(&key_buf, @intCast(n)))).?;
         try testing.expectEqualSlices(u8, want, got);
     }
+}
+
+/// True when the log has every segment it may have.
+fn log_is_full(tmp: *testing.TmpDir, options: fx.Options) !bool {
+    var sub = tmp.dir.openDir(testing.io, fx.sub_path, .{}) catch return false; // Not made yet.
+    sub.close(testing.io);
+    const count = try fx.wal_count(tmp.dir, fx.sub_path);
+    assert(count >= 1);
+    assert(count <= options.wal_segments_max);
+    return count == options.wal_segments_max;
+}
+
+/// `Io` that fails every deletion, as a crash between a checkpoint and its reclaim would.
+fn no_deletes(fio: *fault_io.FaultIo) std.Io {
+    fault_io.FaultIo.init(fio, testing.io, .{
+        .write = .none,
+        .read = .none,
+        .after_calls = 0,
+        .delete_fail_after = 0,
+    });
+    assert(fio.delete_calls == 0);
+    assert(fio.plan.delete_fail_after != null);
+    return fio.io();
+}
+
+test "recover: a reclaim cut short by a crash does not stop later writes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const options = small_log_options();
+    const scratch = try testing.allocator.alloc(u8, options.value_len_max);
+    defer testing.allocator.free(scratch);
+    var fio: fault_io.FaultIo = undefined;
+    const io = no_deletes(&fio);
+    // Each run ends in a checkpoint that is durable and reclaims nothing; the runs after the
+    // first few get one put done each, until that put needs the last segment.
+    for (0..1000) |_| {
+        if (try log_is_full(&tmp, options)) break;
+        var db = try Db.open(io, testing.allocator, tmp.dir, fx.sub_path, options);
+        defer db.close();
+        db.state.cp.reclaim_lsn = 0; // Leaves the last reclaim as it is: the case under test.
+        for (0..100) |_| {
+            fx.fill(&db, scratch, options.value_len_max, 100, 0) catch |err| {
+                try testing.expect(err == error.AccessDenied); // From the checkpoint of a put.
+                break;
+            };
+        } else return error.TestUnexpectedResult;
+    } else return error.TestUnexpectedResult;
+
+    // Clean, because the last checkpoint is durable, and yet the log is full.
+    const left = try fx.wal_count(tmp.dir, fx.sub_path);
+    var db = try open_named(&tmp, fx.sub_path, options);
+    defer db.close();
+    try fx.fill(&db, scratch, options.value_len_max, 100, 1);
+    try testing.expect(try fx.wal_count(tmp.dir, fx.sub_path) < left);
+    try fx.check(&db, scratch, options.value_len_max, 100, 1, true);
 }
 
 test "recover: checkpoint keeps the log bounded, a clean one is a no-op" {
@@ -427,6 +484,110 @@ test "recover: a torn log tail is repaired and the last put is lost" {
 
     try testing.expectEqualStrings("2", (try rec.get("b")).?);
     try testing.expectEqualStrings("4", (try rec.get("d")).?);
+    try testing.expect((try rec.get("c")) == null);
+}
+
+/// A crash image with three acknowledged puts; returns where the frames of the last one start
+/// and end in segment 1.
+fn three_puts(tmp: *testing.TmpDir, options: fx.Options) ![2]u64 {
+    assert(options.page_size >= 512);
+    assert(options.sync_policy == .none);
+    var db = try open_named(tmp, fx.sub_path, options);
+    defer db.close();
+    try db.put("a", "1");
+    try db.put("b", "2");
+    const start = db.state.writer.position();
+    try db.put("c", "3");
+    const end = db.state.writer.position();
+    assert(start.segment_index == 1 and end.segment_index == 1);
+    try fx.crash_copy(tmp.dir, fx.sub_path, crash_name);
+    return .{ start.offset, end.offset };
+}
+
+/// Inverts `len` bytes at `from` in segment 1 of the crash image; a second call undoes it.
+fn invert(tmp: *testing.TmpDir, from: u64, len: usize) !void {
+    var bytes: [512]u8 = undefined;
+    assert(len >= 1);
+    assert(len <= bytes.len);
+    var sub = try tmp.dir.openDir(testing.io, crash_name, .{});
+    defer sub.close(testing.io);
+    const segment = try sub.openFile(testing.io, "wal/wal-00000001.log", .{ .mode = .read_write });
+    defer segment.close(testing.io);
+
+    const read = try segment.readPositionalAll(testing.io, bytes[0..len], from);
+    try testing.expectEqual(len, read);
+    for (bytes[0..len]) |*byte| byte.* = ~byte.*;
+    try segment.writePositionalAll(testing.io, bytes[0..len], from);
+}
+
+test "recover: damage to the pages of the last acknowledged put is reported, never cut off" {
+    // The commit frame after them is intact, and it was written only once they were durable:
+    // so they reached the disk and were damaged there. A torn tail has no such frame.
+    for ([_]u32{ 512, 4096 }) |page_size| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const options = fx.options(page_size, .none);
+        const group = try three_puts(&tmp, options);
+        const commit_len = 25;
+        var at = group[0];
+        for (0..64) |_| {
+            if (at + commit_len >= group[1]) break;
+            const len: usize = @intCast(@min(512, group[1] - commit_len - at));
+            try invert(&tmp, at, len);
+            for (0..2) |_| { // The second open finds it as the first one did.
+                if (open_named(&tmp, crash_name, options)) |opened| {
+                    var db = opened;
+                    db.close();
+                    return error.TestExpectedError;
+                } else |err| switch (err) {
+                    error.ChecksumMismatch, error.Corrupted => {},
+                    else => return err,
+                }
+            }
+            try invert(&tmp, at, len);
+            at += len;
+        } else return error.TestUnexpectedResult;
+        var rec = try open_named(&tmp, crash_name, options); // Whole again.
+        defer rec.close();
+        try testing.expectEqualStrings("3", (try rec.get("c")).?);
+    }
+}
+
+test "recover: damage to the last commit frame takes its whole put, and only that" {
+    // Known limit (ADR-0003 section 8): a damaged last frame cannot be told from a torn one.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const options = fx.options(512, .none);
+    const group = try three_puts(&tmp, options);
+    try invert(&tmp, group[1] - 8, 8);
+
+    var rec = try open_named(&tmp, crash_name, options);
+    defer rec.close();
+    try testing.expectEqualStrings("1", (try rec.get("a")).?);
+    try testing.expectEqualStrings("2", (try rec.get("b")).?);
+    try testing.expect((try rec.get("c")) == null);
+}
+
+test "recover: damage to an acknowledged commit frame under a put in flight is reported" {
+    // The put behind it was only written because the damaged frame was durable.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const options = fx.options(512, .none);
+    const group = try three_puts(&tmp, options);
+    {
+        var sub = try tmp.dir.openDir(testing.io, crash_name, .{});
+        defer sub.close(testing.io);
+        const log = try sub.openFile(testing.io, "wal/wal-00000001.log", .{ .mode = .read_write });
+        defer log.close(testing.io);
+        try log.setLength(testing.io, group[1] - 25); // Killed before the last commit frame.
+    }
+    try invert(&tmp, group[0] - 8, 8);
+    try testing.expectError(error.ChecksumMismatch, open_named(&tmp, crash_name, options));
+
+    try invert(&tmp, group[0] - 8, 8); // Whole again: only the put in flight goes.
+    var rec = try open_named(&tmp, crash_name, options);
+    defer rec.close();
+    try testing.expectEqualStrings("2", (try rec.get("b")).?);
     try testing.expect((try rec.get("c")) == null);
 }
 

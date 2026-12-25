@@ -350,7 +350,7 @@ pub const Tree = struct {
         if (pool.track_overflow) return error.Failed;
         self.drop_unlinked(frees_from);
         if (pool.track_len == 0) return error.Failed;
-        if (self.op_popped) try pool.pages.sync(io); // Rule A: pops durable before a frame.
+        if (self.op_popped) try pool.pages.sync_writes(io); // Rule A: pops durable before a frame.
         const ids = pool.track[0..pool.track_len];
         std.mem.sort(u32, ids, {}, std.sort.asc(u32));
         const ops_max: u32 = node.op_pages_max(self.page_size);
@@ -396,7 +396,7 @@ pub const Tree = struct {
         const pool = self.pool;
         assert(pool.track_on);
         if (pool.track_overflow or pool.track_len != chain_n) return error.Failed;
-        if (self.op_popped) try pool.pages.sync(io); // Rule A for the chain's ids.
+        if (self.op_popped) try pool.pages.sync_writes(io); // Rule A for the chain's ids.
         const ids = pool.track[0..pool.track_len];
         std.mem.sort(u32, ids, {}, std.sort.asc(u32));
         const chunk_max: usize = 2 * @as(usize, node.height_max(self.page_size)) + 1;

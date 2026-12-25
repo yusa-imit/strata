@@ -93,7 +93,11 @@ pub fn options(
 ) recovery.ReplayOptions {
     assert(lsn1 == 1);
     assert(segments_max >= 1);
-    const segment_options: s.Options = .{ .segments_max = segments_max, .sync_policy = policy };
+    const segment_options: s.Options = .{
+        .segments_max = segments_max,
+        .sync_policy = policy,
+        .tail_rule = .every_frame,
+    };
     return .{ .from_lsn = from_lsn, .segment_options = segment_options };
 }
 

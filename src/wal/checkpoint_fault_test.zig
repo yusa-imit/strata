@@ -123,8 +123,9 @@ fn sweep(size: u32, warm: bool) !void {
     assert(size >= 512);
     assert(size <= 65536);
     const counts = try dry_run(size, warm);
-    // Segment sync, creation sync, directory sync, commit, two page syncs, directory sync.
-    try testing.expectEqual(@as(u32, 7), counts.syncs);
+    // Segment sync, creation sync, directory sync, commit, two page syncs, and a directory
+    // sync after each of the three deletions.
+    try testing.expectEqual(@as(u32, 9), counts.syncs);
     try testing.expect(counts.writes >= 5); // Header, frame, pages, page 0.
     try testing.expectEqual(@as(u32, 3), counts.deletes);
     var seen: u32 = 0;

@@ -38,7 +38,7 @@ fn build(dir: Io.Dir) !Log {
 fn seg_options(policy: file_mod.SyncPolicy) s.Options {
     assert(frames_count == 6);
     assert(segment_bytes_max > header_size);
-    return .{ .segments_max = 8, .sync_policy = policy };
+    return .{ .segments_max = 8, .sync_policy = policy, .tail_rule = .every_frame };
 }
 
 fn truncate(dir: Io.Dir, policy: file_mod.SyncPolicy, last_lsn: Lsn) !void {

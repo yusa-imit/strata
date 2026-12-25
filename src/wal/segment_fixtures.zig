@@ -117,7 +117,11 @@ pub fn name_of(index: u32) [s.name_size]u8 {
 }
 
 pub fn opts(policy: file_mod.SyncPolicy) s.Options {
-    const options: s.Options = .{ .segments_max = 8, .sync_policy = policy };
+    const options: s.Options = .{
+        .segments_max = 8,
+        .sync_policy = policy,
+        .tail_rule = .every_frame,
+    };
     assert(options.segments_max >= 1);
     assert(options.sync_policy == policy);
     return options;

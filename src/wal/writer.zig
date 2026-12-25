@@ -11,7 +11,7 @@
 //! closed (section 9): it moves only after a `File.sync` of the segment returned, or after a
 //! rotation synced the segment it left, or after `init` synced the newest segment it opened
 //! (unless the policy is `.none`): a frame read back may never have been synced, so `init` of a
-//! non-empty log syncs once before it counts the frames it found as durable.
+//! non-empty log syncs it, and the directory, before it counts the frames it found as durable.
 //! `next_lsn < 2^63` always (`error.LsnExhausted` otherwise).
 //! Rotation (section 9): before an `n` byte frame, if the segment already holds a frame and
 //! `offset + n > segment_bytes_max`, the writer syncs the segment, creates `index + 1` with
@@ -19,6 +19,10 @@
 //! frame; a lone frame may exceed the option. The next segment is created, and so locked,
 //! before the previous one is closed, so there is no gap in the lock. `SegmentLimit` and
 //! `SegmentIndexExhausted` are refused before any side effect and do not latch the writer.
+//! Commit points: under `TailRule.commit_frames` a `commit` or `checkpoint` frame is written
+//! only after every frame before it is durable, and the next frame only after it is, so `append`
+//! syncs first when either is pending. A power cut therefore never keeps a commit point and
+//! loses a frame before it, nor keeps a frame of the next group and loses the commit point.
 //! Latch: an I/O failure after validation (a write, a sync, a rotation step) sets `failed`, and
 //! every later `append` and `sync` returns `error.Failed` without touching the files. A failed
 //! sync is never retried (the kernel may have dropped the dirty pages, section 9), and a
@@ -45,7 +49,8 @@
 //! `group_commit_bytes_max` bounds the pending bytes a leader waits for, not a buffer.
 //! Cost sketch: `init` reads the log once (see `reader.zig`); `append` is one CRC32C pass and
 //! one positional write of the frame, plus a rotation (two syncs and a directory sync) once per
-//! segment; `sync` is one file sync, or nothing when the log is already durable.
+//! segment and, under `commit_frames`, one file sync before a commit point; `sync` is one file
+//! sync, or nothing when the log is already durable.
 //! Directory durability (ADR-0003 section 2 and open question 4): after every `Segment.create`
 //! the directory is synced through `platform.sync_dir`, a free function in `file/` rather than
 //! a `File` method, so a durable segment is also durable by name. Under `SyncPolicy.none`
@@ -74,6 +79,8 @@ pub const Options = struct {
     segments_max: u32,
     /// One `durable_lsn` must mean one thing, so it is chosen once per log (section 9).
     sync_policy: file.SyncPolicy,
+    /// When the writer syncs before a frame, and what the reader makes of a damaged tail.
+    tail_rule: segment.TailRule,
     /// A segment that already holds a frame takes no frame that would end past this size.
     /// In `(segment_header_size, segment_bytes_limit - frame_bytes_max]`.
     segment_bytes_max: u64,
@@ -122,7 +129,11 @@ fn options_check(options: Options) void {
 
 fn segment_options(options: Options) segment.Options {
     options_check(options);
-    return .{ .segments_max = options.segments_max, .sync_policy = options.sync_policy };
+    return .{
+        .segments_max = options.segments_max,
+        .sync_policy = options.sync_policy,
+        .tail_rule = options.tail_rule,
+    };
 }
 
 /// Reads the log to its end: the cursor position, the last frame's LSN and the segment counts.
@@ -237,6 +248,8 @@ pub const Writer = struct {
     next_lsn: Lsn,
     /// LSN of the last frame appended, or 0.
     last_lsn: Lsn,
+    /// The last frame appended was a `commit` or `checkpoint` frame; see `sync_before`.
+    after_commit_point: bool,
     /// LSN of the last frame known durable, or 0; never above `last_lsn`.
     durable_lsn: Lsn,
     failed: bool,
@@ -271,6 +284,10 @@ pub const Writer = struct {
         // Frames read back may never have reached the disk (a crash after the write, before the
         // sync): durable means a sync returned after the write (section 9), so make it true.
         if (tail.last_lsn > 0 and options.sync_policy != .none) try opened.current.sync(io);
+        // The same for its name: a process killed between creating a segment and syncing the
+        // directory leaves a name that a power cut would still take, with every later frame.
+        const found = tail.live_count >= 1 and tail.live_count == tail.file_count;
+        if (found and options.sync_policy != .none) try platform.sync_dir(io, dir);
         const frame_bytes = opened.offset - segment.segment_header_size;
         target.* = .{
             .dir = dir,
@@ -281,6 +298,7 @@ pub const Writer = struct {
             .offset = opened.offset,
             .next_lsn = opened.current.first_lsn + frame_bytes,
             .last_lsn = tail.last_lsn,
+            .after_commit_point = false, // Whatever the last frame is, it was just synced.
             .durable_lsn = tail.last_lsn,
             .failed = false,
             .group = .{},
@@ -381,6 +399,7 @@ pub const Writer = struct {
         if (self.next_lsn + total >= frame.lsn_limit) return error.LsnExhausted;
         const full = self.offset + total > self.options.segment_bytes_max;
         if (full and self.offset > segment.segment_header_size) try self.rotate(io);
+        try self.sync_before(io, frame_type);
 
         const lsn = self.next_lsn;
         const used = frame.seal(self.buf, lsn, frame_type, payload_len);
@@ -391,7 +410,22 @@ pub const Writer = struct {
         self.offset += used;
         self.next_lsn += used;
         self.last_lsn = lsn;
+        self.after_commit_point = frame_type == .commit or frame_type == .checkpoint;
         return lsn;
+    }
+
+    /// `TailRule.commit_frames`: a commit point (a `commit` or `checkpoint` frame) may exist on
+    /// disk only when every frame before it does, and the next group only when the commit point
+    /// does. A no-op for the other rule, between two frames of a group, and when nothing is
+    /// pending: a caller that commits each group before it starts the next pays one sync here.
+    fn sync_before(self: *Writer, io: Io, frame_type: frame.Type) SyncError!void {
+        assert(!self.failed);
+        assert(self.durable_lsn <= self.last_lsn);
+        const rule = self.options.tail_rule;
+        if (rule == .every_frame) return;
+        if (!rule.proves(frame_type) and !self.after_commit_point) return;
+        try self.sync(io);
+        assert(self.durable_lsn == self.last_lsn);
     }
 
     /// Makes every appended frame durable per the `SyncPolicy` and moves `durable_lsn` to the
@@ -497,5 +531,6 @@ test {
     _ = @import("writer_fault_test.zig");
     _ = @import("writer_commit_test.zig");
     _ = @import("writer_parts_test.zig");
+    _ = @import("tail_rule_test.zig");
     _ = @import("group_commit.zig");
 }
