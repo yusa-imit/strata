@@ -107,6 +107,8 @@ test "redo: a page past page_count grows the file and the gap reads unwritten" {
         try testing.expectEqual(@as(u64, size) * 7, try env.pm.file.length(testing.io));
         try env.expect_page(6, 3, 12);
         try fx.expect_read_error(&env.pm, 3, error.Unwritten);
+        try fx.expect_page0_intact(&env.pm, 1); // Page 0 follows with the sync after redo.
+        try env.pm.sync(testing.io);
         try fx.expect_page0_intact(&env.pm, 7);
         try env.expect_stats(1, 0, 0);
     }
@@ -191,7 +193,7 @@ test "redo: a page id at the file limit is Failed, however large" {
     try testing.expectEqual(rx.page_count_max, env.pm.page_count);
 }
 
-test "redo: an I/O error on read, write or growth is Failed and the page stays as it was" {
+test "redo: an I/O error on read or write is Failed and the page stays as it was" {
     var env: Env = undefined;
     try env.init(512, 4);
     defer env.deinit();
@@ -212,10 +214,11 @@ test "redo: an I/O error on read, write or growth is Failed and the page stays a
     try testing.expectError(error.Failed, write_got);
     try env.expect_page(2, 1, 5);
 
-    std.mem.writeInt(u32, payload[0..4], 6, .little); // Needs growth, whose page-0 write fails.
+    std.mem.writeInt(u32, payload[0..4], 6, .little); // Grows the file, then fails to write.
     const grow_got = env.apply_with(writes.io(), .page_image, 9, payload);
     try testing.expectError(error.Failed, grow_got);
-    try testing.expectEqual(@as(u32, 4), env.pm.page_count);
+    try testing.expectEqual(@as(u32, 7), env.pm.page_count);
+    try fx.expect_read_error(&env.pm, 6, error.Unwritten);
     try fx.expect_page0_intact(&env.pm, 4);
     try env.expect_stats(0, 0, 0);
 }

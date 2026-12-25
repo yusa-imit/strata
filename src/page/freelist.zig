@@ -119,6 +119,25 @@ pub fn decode_trunk(page: []const u8, id: Id) DecodeError!Trunk {
     return .{ .next = if (next_raw == 0) null else @fromBackingInt(next_raw), .count = count };
 }
 
+/// Live slot `slot_index` of a trunk that `decode_trunk` accepted.
+pub fn trunk_entry(page: []const u8, slot_index: u32) Id {
+    assert(slot_index < get(page, offset_count));
+    const raw = get(page, slot_offset(slot_index));
+    assert(raw != 0); // `decode_trunk` refuses a zero id in a live slot.
+    return @fromBackingInt(raw);
+}
+
+/// Appends `freed` as slot `slot_index` to a trunk image being built from `format_trunk`. The
+/// checksum is stale until the caller seals the page with `header.encode`. Preconditions: the
+/// image has exactly `slot_index` slots, fewer than its capacity, and does not name `freed`.
+pub fn fill_slot(page: []u8, slot_index: u32, freed: Id) void {
+    assert(freed != .file_header);
+    assert(slot_index < capacity_of(page));
+    assert(get(page, offset_count) == slot_index);
+    put(page, slot_offset(slot_index), @backingInt(freed));
+    put(page, offset_count, slot_index + 1);
+}
+
 /// True when live slot `ids[0..count]` already names `freed`. Used only inside assertions.
 fn contains(page: []const u8, count: u32, freed: Id) bool {
     assert(count <= capacity_of(page));

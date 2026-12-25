@@ -11,10 +11,13 @@
 //! the log ends at its predecessor, or is empty if that is segment 1. `next` returns `null`
 //! only at a clean end: the end of the newest segment's frames, or zeros up to its end. A bad
 //! frame is `TornWrite` iff it is in the newest segment, is not intact (`frame.intact`) and no
-//! intact frame starts at any later offset of that segment (the look-ahead); the only error a
-//! recovery may truncate on. Otherwise it is `ChecksumMismatch` if the checksum failed, else
-//! `Corrupted`. Every LSN handed to `frame.decode` is range-checked first, so corrupt headers
-//! are typed errors, never assertion failures. After an error `next` must not be called again.
+//! intact frame that proves it was durable starts at any later offset of that segment (the
+//! look-ahead); the only error a recovery may truncate on. Which frames prove that is
+//! `Options.tail_rule`: any, or only a `commit` or `checkpoint` frame and the frame right behind
+//! a damaged one of those. Otherwise a bad frame is `ChecksumMismatch` if the checksum failed,
+//! else `Corrupted`. Every LSN handed to `frame.decode` is range-checked first, so corrupt
+//! headers are typed errors, never assertion failures. After an error `next` must not be called
+//! again.
 //! Allocation: `open` allocates once, from the `gpa` it is given: one `frame_bytes_max` frame
 //! buffer, one `read_window_size` read-ahead window and `segments_max` 16 byte directory
 //! entries. `next`, `position` and the look-ahead allocate nothing (the look-ahead uses a
@@ -553,7 +556,7 @@ pub const Reader = struct {
 
     /// ADR-0003 section 8: a bad frame is a torn tail iff the segment is the newest, the bytes
     /// are not what a writer wrote at this position (`image` is the frame buffer) and no intact
-    /// frame follows anywhere in the rest of the segment.
+    /// frame that proves them durable follows in the rest of the segment.
     fn tail_is_torn(
         self: *Reader,
         io: Io,
@@ -564,12 +567,37 @@ pub const Reader = struct {
         assert(self.lsn < frame.lsn_limit);
         if (!self.is_newest()) return false;
         if (frame.intact(image, self.lsn)) return false; // Wrong by rule, not by a crash.
-        return !(try self.intact_frame_after(io, seg));
+        if (try self.next_group_after(io, seg, image)) return false;
+        return !(try self.proof_after(io, seg));
+    }
+
+    /// `TailRule.commit_frames`: true when the bad frame at the cursor was a commit point and an
+    /// intact frame of any type starts right behind it. The writer made the commit point durable
+    /// before it wrote that frame, so the damage is no crash. Clobbers the frame buffer.
+    fn next_group_after(
+        self: *Reader,
+        io: Io,
+        seg: segment.Segment,
+        image: []const u8,
+    ) NextError!bool {
+        assert(image.len <= frame.frame_bytes_max);
+        assert(self.offset < self.length);
+        if (self.options.tail_rule == .every_frame) return false; // `proof_after` sees them all.
+        if (!frame.was_commit_point(image, self.lsn)) return false;
+        const at = self.offset + frame.commit_point_size;
+        const lsn_at = self.lsn + frame.commit_point_size;
+        if (at + frame.frame_header_size > self.length or lsn_at >= frame.lsn_limit) return false;
+        const head = self.buf[0..frame.frame_header_size];
+        try read_exact(io, seg, head, at);
+        const total = Reader.regular_total(head, self.length - at) orelse return false;
+        try read_exact(io, seg, self.buf[0..total], at);
+        return frame.intact(self.buf[0..total], lsn_at);
     }
 
     /// True when some offset after the cursor in the current segment starts a frame that is
-    /// intact for its position. Clobbers the frame buffer.
-    fn intact_frame_after(self: *Reader, io: Io, seg: segment.Segment) NextError!bool {
+    /// intact for its position and was written only once the frame at the cursor was durable
+    /// (`TailRule.proves`). Clobbers the frame buffer.
+    fn proof_after(self: *Reader, io: Io, seg: segment.Segment) NextError!bool {
         var window: [window_size]u8 = @splat(0);
         var base = self.offset + 1;
         for (0..windows_max) |_| {
@@ -585,7 +613,7 @@ pub const Reader = struct {
         unreachable;
     }
 
-    /// Looks for an intact frame starting inside `bytes`, which holds the segment bytes from
+    /// Looks for such a frame starting inside `bytes`, which holds the segment bytes from
     /// file offset `base`: a cheap stored-LSN match first, the checksum only on a match.
     fn scan_window(
         self: *Reader,
@@ -606,6 +634,8 @@ pub const Reader = struct {
             if (len > frame.payload_bytes_max) continue;
             const total = frame.frame_header_size + len;
             if (at + total > self.length) continue; // Cut short: not a whole frame.
+            const frame_type: frame.Type = @fromBackingInt(bytes[y + frame.offset_type]);
+            if (!self.options.tail_rule.proves(frame_type)) continue;
             try read_exact(io, seg, self.buf[0..total], at);
             if (frame.intact(self.buf[0..total], lsn_at)) return true;
         }

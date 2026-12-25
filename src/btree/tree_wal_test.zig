@@ -149,6 +149,7 @@ pub fn replay_log(env: *Env, page_redo: *redo.PageRedo) !void {
         .segment_options = .{
             .segments_max = segment_options.segments_max,
             .sync_policy = .none,
+            .tail_rule = segment_options.tail_rule,
         },
     };
     const target = page_redo.apply_target();

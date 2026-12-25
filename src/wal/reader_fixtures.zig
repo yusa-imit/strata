@@ -29,7 +29,7 @@ pub fn frame_size(n: usize) u32 {
 
 pub fn opts(segments_max: u32) s.Options {
     assert(segments_max >= 1);
-    return .{ .segments_max = segments_max, .sync_policy = .none };
+    return .{ .segments_max = segments_max, .sync_policy = .none, .tail_rule = .every_frame };
 }
 
 /// LSN one past the last byte of a segment image of `len` bytes that starts at `first_lsn`.

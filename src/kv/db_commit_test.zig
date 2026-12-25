@@ -40,6 +40,7 @@ fn shape_of(dir: Io.Dir, name: []const u8) !Shape {
     const segment_options: @import("../wal/segment.zig").Options = .{
         .segments_max = 8,
         .sync_policy = .none,
+        .tail_rule = .commit_frames,
     };
     try reader.Reader.open(&rd, testing.io, testing.allocator, wal, segment_options);
     defer rd.deinit(testing.io, testing.allocator);

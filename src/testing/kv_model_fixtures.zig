@@ -293,7 +293,7 @@ pub const Run = struct {
     }
 
     /// The write returned: the pending op is part of the model now.
-    fn committed(run: *Run) void {
+    pub fn committed(run: *Run) void {
         assert(run.pending.len >= 1);
         run.model.apply(&run.pending);
         run.pending = .none;
@@ -302,7 +302,7 @@ pub const Run = struct {
         assert(run.model.count() <= keys_max);
     }
 
-    fn op_put(run: *Run, db: *Db) !void {
+    pub fn op_put(run: *Run, db: *Db) !void {
         const n = run.rng.random().uintLessThan(u32, keys_max);
         const gen = run.next_gen();
         var key_buf: [8]u8 = undefined;
@@ -312,7 +312,7 @@ pub const Run = struct {
         run.committed();
     }
 
-    fn op_delete(run: *Run, db: *Db) !void {
+    pub fn op_delete(run: *Run, db: *Db) !void {
         const n = run.rng.random().uintLessThan(u32, keys_max);
         var key_buf: [8]u8 = undefined;
         run.pending.add(n, 0);
@@ -322,7 +322,7 @@ pub const Run = struct {
         run.committed();
     }
 
-    fn op_batch(run: *Run, db: *Db) !void {
+    pub fn op_batch(run: *Run, db: *Db) !void {
         const r = run.rng.random();
         var wb: WriteBatch = undefined;
         try WriteBatch.init(&wb, testing.allocator, db);
@@ -348,7 +348,7 @@ pub const Run = struct {
         run.stats.batches += 1;
     }
 
-    fn op_checkpoint(run: *Run, db: *Db) !void {
+    pub fn op_checkpoint(run: *Run, db: *Db) !void {
         assert(run.pending.len == 0);
         try db.checkpoint();
         // A checkpoint changes no contents: the model still holds exactly.
@@ -399,7 +399,7 @@ pub const Run = struct {
     }
 
     /// A scan of a random half-open range against the model.
-    fn op_scan(run: *Run, db: *Db) !void {
+    pub fn op_scan(run: *Run, db: *Db) !void {
         const r = run.rng.random();
         const from = r.uintLessThan(u32, keys_max);
         const to = r.intRangeAtMost(u32, from, keys_max); // `keys_max` is +infinity.

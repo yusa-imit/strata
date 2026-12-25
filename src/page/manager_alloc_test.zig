@@ -47,7 +47,7 @@ fn free_raw(pm: *PageManager, raw: u32) !void {
     try pm.free(testing.io, id_at(raw));
 }
 
-test "allocate: a fresh file grows one page at a time and the new pages read as unwritten" {
+test "allocate: a fresh file grows a page at a time, unwritten, and page 0 follows a sync" {
     for (fx.sizes_all) |size| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -60,6 +60,8 @@ test "allocate: a fresh file grows one page at a time and the new pages read as 
             try testing.expectEqual(@as(u32, @intCast(expected)), try alloc_raw(&pm));
             try testing.expectEqual(@as(u32, @intCast(expected + 1)), pm.page_count);
             try testing.expectEqual(@as(u64, size) * pm.page_count, try pm.file.length(testing.io));
+            try fx.expect_page0_intact(&pm, @intCast(expected)); // Not before a sync.
+            try pm.sync(testing.io);
             try fx.expect_page0_intact(&pm, pm.page_count);
             try fx.expect_read_error(&pm, @intCast(expected), error.Unwritten);
         }
@@ -80,6 +82,7 @@ test "allocate: growth stops at page_count_max with NoSpaceLeft and changes noth
     try testing.expectError(error.NoSpaceLeft, pm.allocate(testing.io));
     try testing.expectEqual(@as(u32, 3), pm.page_count);
     try testing.expectEqual(@as(u64, 3 * 512), try pm.file.length(testing.io));
+    try pm.sync(testing.io);
     try fx.expect_page0_intact(&pm, 3);
 
     try free_raw(&pm, 2); // Freed pages are reused even when growth is exhausted.

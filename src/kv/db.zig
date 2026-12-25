@@ -9,20 +9,22 @@
 //! a group: its `page_images` frame(s), then one `commit` frame; a group that logged nothing (an
 //! absent-key `delete`, an empty batch) logs no `commit` frame and is not a commit point.
 //!
-//! Durability: `put` and `delete` return after `Writer.commit` of their `commit` frame returned,
-//! then raise the pool gate to it (the last commit point, never `writer.durable_lsn`). `close`
+//! Durability: `put` and `delete` return after `Writer.commit` of their `commit` frame returned
+//! (two syncs: the writer makes the group's frames durable before it writes that frame), then
+//! raise the pool gate to it (the last commit point, never `writer.durable_lsn`). `close`
 //! runs a checkpoint (all pages flushed and synced, `wal_lsn` = the last frame), so a clean
 //! reopen replays nothing but the checkpoint frame. After a crash, `open` runs `redo_start`
 //! from `wal_lsn`, a first `Recovery.replay` into `CommitScan` (the last commit point `K`, a
-//! torn tail repaired), `Recovery.truncate_after(K)`, a second replay into `PageRedo` (the page
-//! lsn makes redo idempotent), a `PageManager.sync`, and only then builds the writer and the
-//! pool. No frame past `K` is ever applied, and the log ends at `K` before the writer appends.
+//! torn tail repaired), `Recovery.truncate_after(K)`, `Recovery.sync_log`, a second replay into
+//! `PageRedo` (the page lsn makes redo idempotent), a `PageManager.sync`, and only then builds the
+//! writer and the pool. No frame past `K` is ever applied, and the log ends at `K` before the
+//! writer appends. Last, `free_list.settle` checks the free list and rebuilds a torn one.
 //! Latch: a failed commit, checkpoint or tree op that left unlogged pages drops the pool and
 //! every later call is `Failed`; reopen recovers by replay.
 //! Allocation: `open` allocates the `State`, the pool, the writer buffer, `frees`, `track` and
 //! `value_buf`, which stay until `close`, and nothing else after it returns. During `open`,
-//! `probe_log`, `redo_start` and `Recovery.replay` each open a log `Reader` that allocates via
-//! `gpa` and frees it before returning, and the redo page buffer is freed likewise. `gpa` is
+//! `probe_log`, `redo_start` and `Recovery` each open a log `Reader` that allocates via `gpa` and
+//! frees it before returning; the redo page buffer and the free list bitmap go likewise. `gpa` is
 //! stored to free the long-lived buffers in `close`. Only this file caches an `Io` (`Db.io`,
 //! set once, asserted equal to `State.io` by every method).
 
@@ -48,6 +50,7 @@ const redo = @import("../wal/redo.zig");
 const segment = @import("../wal/segment.zig");
 const writer_mod = @import("../wal/writer.zig");
 const errors = @import("errors.zig");
+const free_list = @import("free_list.zig");
 const iterator = @import("iterator.zig");
 
 pub const Error = errors.Error;
@@ -60,6 +63,7 @@ pub const CheckpointError = errors.CheckpointError;
 pub const BatchError = errors.BatchError;
 pub const CommitError = errors.CommitError;
 pub const ScanError = errors.ScanError;
+pub const FreeListState = free_list.State;
 pub const Range = iterator.Range;
 pub const Iterator = iterator.Iterator;
 
@@ -167,7 +171,11 @@ const State = struct {
     value_buf: []u8,
     /// The last commit point: a `commit` or `checkpoint` frame, or 0. The pool gate (section 7).
     commit_lsn: frame.Lsn,
+    /// Where `open` started to replay, or 0: the checkpoint the page file named.
+    redo_lsn: frame.Lsn,
     failed: bool,
+    /// What `open` made of the free list; see `Db.free_list_state`.
+    free_list: free_list.State,
     /// The write counter and the live-scan count shared with the `Iterator` (section 9).
     scan: iterator.Shared,
 
@@ -187,6 +195,7 @@ const State = struct {
         return .{
             .segments_max = self.options.wal_segments_max,
             .sync_policy = self.options.sync_policy,
+            .tail_rule = .commit_frames, // A group is acknowledged by its commit frame.
             .segment_bytes_max = self.options.wal_segment_bytes_max,
             .group_commit_window = .zero, // One caller per `Db`: nobody joins a window.
         };
@@ -198,6 +207,7 @@ const State = struct {
         return .{
             .segments_max = self.options.wal_segments_max,
             .sync_policy = self.options.sync_policy,
+            .tail_rule = .commit_frames, // A group is acknowledged by its commit frame.
         };
     }
 
@@ -224,7 +234,12 @@ const State = struct {
         assert(!self.failed);
         assert(self.pool.pinned_count() == 0);
         assert(self.writer.last_lsn == self.commit_lsn); // Between groups: no open one.
-        if (self.writer.last_lsn == self.pm.wal_lsn) return; // Clean: nothing to checkpoint.
+        if (self.writer.last_lsn == self.pm.wal_lsn) { // Clean: nothing to checkpoint.
+            if (self.cp.reclaim_lsn == 0 or self.writer.live_count == 1) return;
+            // Segments a crash or an error kept from the last reclaim: they fill the log.
+            _ = self.cp.reclaim(io) catch |err| return map(err);
+            return;
+        }
         _ = self.cp.run(io) catch |err| {
             self.latch();
             return map(err);
@@ -321,6 +336,8 @@ pub const Db = struct {
         state.key_len_eff = @min(options.key_len_max, node.key_len_max(options.page_size));
         state.failed = false;
         state.commit_lsn = 0;
+        state.redo_lsn = 0;
+        state.free_list = .sound;
         state.scan = .init;
         const fresh = try open_sub(state, dir, sub_path);
         errdefer state.sub.close(io);
@@ -368,6 +385,15 @@ pub const Db = struct {
         const state = self.live();
         assert(state.tree.frees_len <= state.frees.len);
         return state.tree.frees_len;
+    }
+
+    /// How `open` found the free list (a diagnostic): `rebuilt` after a power cut tore it, which
+    /// loses nothing; `unusable` when the tree is damaged as well, so that writes that need or
+    /// free a page are `Corrupted` while reads go on.
+    pub fn free_list_state(self: *const Db) FreeListState {
+        const state = self.live();
+        assert((state.free_list == .unusable) == state.pm.freelist_damaged);
+        return state.free_list;
     }
 
     /// The effective key limit: `min(options.key_len_max, node.key_len_max(page_size))`.
@@ -562,7 +588,7 @@ fn open_files(state: *State, gpa: Allocator, fresh: bool) Error!void {
         };
     } else {
         manager.PageManager.open(&state.pm, io, state.sub, pages_name, pm_options) catch |err| {
-            return map_missing(err);
+            return errors.map_missing(err);
         };
     }
     errdefer state.pm.close(io);
@@ -573,7 +599,7 @@ fn open_files(state: *State, gpa: Allocator, fresh: bool) Error!void {
         try state.sync_names(state.sub); // C3: `pages.db` and `wal` are durable names.
     }
     state.wal_dir = state.sub.openDir(io, wal_name, .{ .iterate = true }) catch |err| {
-        return map_missing(err);
+        return errors.map_missing(err);
     };
     errdefer state.wal_dir.close(io);
 
@@ -584,7 +610,7 @@ fn open_files(state: *State, gpa: Allocator, fresh: bool) Error!void {
     }
     const writer_options = state.writer_options();
     writer_mod.Writer.init(&state.writer, io, gpa, state.wal_dir, writer_options) catch |err| {
-        return map_init(err);
+        return errors.map_init(err);
     };
     if (state.writer.last_lsn != replayed) {
         state.writer.deinit(io, gpa); // The log changed under our lock: do not trust it.
@@ -612,6 +638,7 @@ fn replay_log(state: *State, gpa: Allocator) Error!checkpoint.Lsn {
         segment_options,
     ) catch |err| return map(err);
     assert(from <= wal_lsn);
+    state.redo_lsn = from;
     const replay_options: recovery.ReplayOptions = .{
         .from_lsn = from,
         .segment_options = segment_options,
@@ -635,6 +662,11 @@ fn replay_log(state: *State, gpa: Allocator) Error!checkpoint.Lsn {
             segment_options,
         ) catch |err| return map(err);
     }
+    // Redo makes pages durable, so the frames it takes them from must be so first (a process
+    // that was killed may have left them in the OS only).
+    recovery.Recovery.sync_log(io, gpa, state.wal_dir, segment_options) catch |err| {
+        return map(err);
+    };
     var target: redo.PageRedo = undefined;
     try redo.PageRedo.init(&target, gpa, &state.pm);
     defer target.deinit(gpa);
@@ -651,27 +683,6 @@ fn replay_log(state: *State, gpa: Allocator) Error!checkpoint.Lsn {
     assert(second.last_lsn == commit_last);
     assert(commit_last >= wal_lsn); // `redo_start` proved the log reaches its checkpoint.
     return commit_last;
-}
-
-/// A missing file or directory where the layout needs one is a damaged database.
-fn map_missing(err: anyerror) Error {
-    assert(@errorName(err).len >= 1);
-    assert(@intFromError(err) != 0);
-    return switch (err) {
-        error.FileNotFound, error.NotDir => error.Corrupted,
-        else => map(err),
-    };
-}
-
-/// `RecoveryRequired` from `Writer.init` is a torn tail after `replay_log` repaired it: another
-/// process touched the log under our lock, which is `Corrupted`.
-fn map_init(err: anyerror) Error {
-    assert(@errorName(err).len >= 1);
-    assert(@intFromError(err) != 0);
-    return switch (err) {
-        error.RecoveryRequired => error.Corrupted,
-        else => map(err),
-    };
 }
 
 /// A reopened database must have at least one live segment: `Writer.init` would otherwise
@@ -726,10 +737,13 @@ fn open_runtime(state: *State, gpa: Allocator, fresh: bool) Error!void {
         tree_mod.Tree.open(tree, &state.pool, root_id, state.frees, state.value_buf) catch |err| {
             return map(err);
         };
+        const pool = &state.pool;
+        state.free_list = try free_list.settle(state.io, gpa, pool, root_id, state.commit_lsn);
     }
     state.tree.attach(&state.writer, state.track);
     state.pool.set_durable_lsn(state.commit_lsn); // The gate: the last commit point (K).
     checkpoint.Checkpoint.init(&state.cp, &state.writer, &state.pool, &state.pm);
+    if (state.redo_lsn != 0) state.cp.adopt(state.redo_lsn);
     assert(state.pool.gate_on);
     assert(state.pool.pinned_count() == 0);
 }
@@ -775,4 +789,5 @@ test {
     _ = @import("batch.zig");
     _ = @import("batch_test.zig");
     _ = @import("iterator.zig");
+    _ = @import("free_list.zig");
 }

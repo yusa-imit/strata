@@ -77,6 +77,27 @@ pub fn map(err: anyerror) Error {
     };
 }
 
+/// A missing file or directory where the layout needs one is a damaged database.
+pub fn map_missing(err: anyerror) Error {
+    assert(@errorName(err).len >= 1);
+    assert(@intFromError(err) != 0);
+    return switch (err) {
+        error.FileNotFound, error.NotDir => error.Corrupted,
+        else => map(err),
+    };
+}
+
+/// `RecoveryRequired` from `Writer.init` is a torn tail after `replay_log` repaired it: another
+/// process touched the log under our lock, which is `Corrupted`.
+pub fn map_init(err: anyerror) Error {
+    assert(@errorName(err).len >= 1);
+    assert(@intFromError(err) != 0);
+    return switch (err) {
+        error.RecoveryRequired => error.Corrupted,
+        else => map(err),
+    };
+}
+
 test {
     _ = @import("errors_test.zig");
 }

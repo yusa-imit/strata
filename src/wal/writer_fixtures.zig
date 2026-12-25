@@ -35,6 +35,7 @@ pub fn options(
     return .{
         .segments_max = segments_max,
         .sync_policy = policy,
+        .tail_rule = .every_frame,
         .segment_bytes_max = segment_bytes_max,
     };
 }

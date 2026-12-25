@@ -97,6 +97,8 @@ test "redo images: a page past page_count grows the file once for the whole fram
         try env.expect_page(4, 4, 12);
         try env.expect_page(9, 9, 12);
         try fx.expect_read_error(&env.pm, 6, error.Unwritten);
+        try fx.expect_page0_intact(&env.pm, 2); // Page 0 follows with the sync after redo.
+        try env.pm.sync(testing.io);
         try fx.expect_page0_intact(&env.pm, 10);
         try env.expect_stats(3, 0, 0);
     }

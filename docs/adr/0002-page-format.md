@@ -165,6 +165,8 @@ twice.
 4. The manager then checks the cross-field invariants above, and that
    `file length >= page_count * page_size`. A longer file is allowed: it is growth that crashed
    before page 0 was updated, and the extra space is reused. Any violation is `error.Corrupted`.
+   A shorter file is damage and never a crash state, because page 0 names a page only once the
+   length that covers it is durable (§7, Growth).
 
 An `error.Unwritten` page 0 (§6) is mapped to `error.Corrupted` by `open`. A file without a header
 is not a strata file. `create` writes and syncs page 0 before it returns.
@@ -247,6 +249,39 @@ Freeing never needs a page, so it never fails for lack of space.
 Push and pop only ever touch the head, so there is no chain walk. Any verification walk is bounded
 by `page_count` (Tiger Style 2), and exceeding that bound means a cycle, which is `Corrupted`.
 
+**Growth.** Nothing orders two unsynced changes to a file: a power cut may keep a new page 0 and
+lose the length set before it. So `allocate` and `ensure_page_count` change only the length and
+the count in memory, and page 0 carries the count of the last file sync (`count_synced`). `sync`
+is one file sync and, when page 0 names fewer pages than that, a page 0 write and a second sync.
+A crash before it leaves the old count and a longer file (§5), and WAL redo grows the count
+again. Neither a trunk nor `freelist_head` ever names a page that page 0 on disk does not:
+`free_at` syncs first when it is handed such a page. A failed sync is final for the manager,
+because the kernel may have dropped the writes it did not report.
+
+**After a power cut.** Trunks and `freelist_head` are rewritten in place and are not logged, so
+any mix of their versions since the last sync may be left: page 0 naming a trunk that never
+reached the disk, a trunk half written, one id in two trunks. None of it can be repaired from the
+list itself, and none of it needs to be, because the list is derived data: a page is free iff the
+tree does not reach it. On open, after redo, `freelist_repair.check` walks the whole list, with a
+bitmap of one bit per page: every trunk decodes, every id lies in the file, none appears twice.
+- If that holds, the list is used as it is. It cannot name a live page: a pop is durable before
+  the page is used (ADR-0004 rule A), a push follows the durable unlink (rule B), so every
+  version of a trunk since the last sync names pages that are free at the last commit point. And
+  after redo every live page holds its own content, so it does not decode as a trunk.
+- If not, the tree is validated in full with a second bitmap, and `rebuild` writes the list anew
+  from the pages the tree does not reach: trunks first, stamped with the last commit point so
+  that redo never overwrites them, a sync, then page 0, a sync. Pages leaked before come back.
+- If the tree is damaged as well, nothing can say which pages are free. The list is marked
+  unusable, `allocate` and `free` return `Corrupted`, and reads go on.
+
+This changes no byte of the format. It costs one read per trunk page at every open, and a full
+read of the tree at the first open after a cut that tore the list.
+
+*Rejected:* cutting the list at the first bad trunk (leaks every page behind it, for good);
+trunk first, sync, then page 0 (the trunk itself still tears above 512 B, and the sync is paid on
+every change of head). Logging the list is the way to make recovery independent of the size of
+the tree. It needs a WAL frame type and an image path for page 0 (ADR-0003 open question 2).
+
 **Why the bitmap is deferred.** A bitmap adds a second structure that must stay consistent with
 the trunk list across crashes, and that consistency needs the WAL that plan 004 has not landed. It
 also needs either a fixed region sized for `page_count_limit`, or its own chain of growable pages.
@@ -318,13 +353,14 @@ on review.
   where the page came from.
 - Rejecting non-zero reserved bytes means even an additive file-header field needs a version bump.
   This is the intended price of failing closed.
-- Duplicate ids in the freelist are not detectable by decode without a bitmap. They are guarded by
-  `free` assertions and the model test until a bitmap or WAL check exists.
+- Duplicate ids in the freelist are not detectable by decode without a bitmap. The walk at open
+  (§7) finds them; between two opens they are guarded by `free` assertions and the model test.
 - In-page offsets at 64 KiB need 17 bits, so a `u16` slot offset cannot address byte 65536. The
   B+Tree ADR must settle this, not this one.
-- Page 0 is rewritten whenever growth or a trunk change happens. Before plan 004, a crash between
-  the trunk write and the page 0 write can leak a page. A leak is safe; a double allocation would
-  not be. Writes are ordered trunk first, then page 0, to keep it that way.
+- Page 0 is rewritten when the head of the list changes, at a checkpoint, and by the first sync
+  after growth, which costs a second file sync.
+- A crash can leak a page: popped and not used, or unlinked and not freed yet. A leak is safe; a
+  double allocation would not be. A rebuild of the list (§7) brings leaked pages back.
 
 ## Verification
 
@@ -358,9 +394,15 @@ These tests land with the later plan-003 items:
    - A page copied on disk to another offset → `ChecksumMismatch`.
    - Allocate/free model with reopen: no id handed out twice, page 0 never allocated, and
      `page_count_max` enforced.
-4. **2C matrix**:
+   - A power cut at every change of a run that grows, frees and reuses pages: page 0 never names
+     a page past the end of the file.
+4. **`page/freelist_repair.zig`**:
+   - Each kind of damage above is refused, and every list the manager writes is accepted.
+   - A rebuild names exactly the pages not in use, at every trunk boundary, and a power cut in
+     the middle of it leaves a list that is refused again or names free pages only.
+5. **2C matrix**:
    - All suites above at the 8 sizes.
    - The real decoder plugged into `src/testing/truncation_matrix_test.zig`: every truncated image
      → `TornWrite`, and every torn image → `ChecksumMismatch` or `Corrupted`. None is accepted, and
      none is `Unwritten` unless all bytes are zero.
-5. **Docs**: `grep -n "0002-page-format" docs/PRD.md` finds the §4.3 link.
+6. **Docs**: `grep -n "0002-page-format" docs/PRD.md` finds the §4.3 link.

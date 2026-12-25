@@ -50,10 +50,12 @@ pub const DecodeError = error{ TornWrite, ChecksumMismatch, Corrupted };
 const offset_len: u32 = 0;
 const offset_crc: u32 = 4;
 const offset_lsn: u32 = 8;
-const offset_type: u32 = 16;
+pub const offset_type: u32 = 16;
 const page_id_size: u32 = 4;
 const checkpoint_payload_size: u32 = 8;
 const commit_payload_size: u32 = 8;
+/// Bytes of a whole `commit` or `checkpoint` frame.
+pub const commit_point_size: u32 = frame_header_size + commit_payload_size;
 /// `page_images` payload prefix: `count u32` then `page_size u32`.
 pub const images_prefix_size: u32 = 8;
 /// Most images a `page_images` payload can hold: the smallest page size fills the frame.
@@ -71,6 +73,8 @@ comptime {
     // A page image (id plus the largest page) must fit in one frame, many times over.
     assert(page_id_size + page_header.page_size_max <= payload_bytes_max);
     assert(images_count_max == 2032);
+    assert(checkpoint_payload_size == commit_payload_size);
+    assert(commit_point_size == 25);
 }
 
 fn get(comptime T: type, bytes: []const u8, offset: u32) T {
@@ -292,6 +296,21 @@ pub fn intact(image: []const u8, lsn_expected: Lsn) bool {
     } else |err| switch (err) {
         error.TornWrite, error.ChecksumMismatch, error.Corrupted => return false,
     }
+}
+
+/// True when the frame at the start of `image`, which is not intact, was a `commit` or
+/// `checkpoint` frame at `lsn_expected` before it was damaged: at least two of its length, LSN
+/// and type still say so. Bytes that a power cut left in the place of another frame do not.
+pub fn was_commit_point(image: []const u8, lsn_expected: Lsn) bool {
+    assert(image.len <= frame_bytes_max);
+    assert(lsn_expected >= lsn_first);
+    if (image.len < commit_point_size) return false;
+    var votes: u32 = 0;
+    if (get(u32, image, offset_len) == commit_payload_size) votes += 1;
+    if (get(u64, image, offset_lsn) == lsn_expected) votes += 1;
+    const frame_type: Type = @fromBackingInt(image[offset_type]);
+    if (frame_type == .commit or frame_type == .checkpoint) votes += 1;
+    return votes >= 2;
 }
 
 test {

@@ -6,6 +6,13 @@
 //! the file does not have yet), `set_wal_lsn` records the checkpoint LSN in page 0 (ADR-0003
 //! section 10), `sync` makes completed writes durable per the file's `SyncPolicy`.
 //!
+//! Growth (ADR-0002 section 7): `allocate` and `ensure_page_count` change the file's length and
+//! `page_count` in memory only. Page 0 may name a page only once the length that covers it is
+//! durable, because nothing orders two unsynced changes: a power cut that kept a new count and
+//! lost the new length left a file that `open` refuses. So page 0 carries `count_synced`, the
+//! count of the last sync, and `sync` publishes a count that grew. A crash before that leaves
+//! the old count and a longer file, which is legal: WAL redo grows the count again.
+//!
 //! Invariants: page 0 holds the file header and is owned by the manager (callers address pages
 //! `1 ..< page_count`); `page_size` is a valid power of two and equals the file header's; the
 //! file is at least `page_count * page_size` bytes and exclusively locked from `create`/`open`
@@ -14,10 +21,13 @@
 //! buffers, so no method allocates and none stores an allocator. The file handle is a leaf value
 //! and `io` is passed per call (ADR-0001). `read`/`write` never sync; durability is the
 //! caller's call.
-//! Freelist updates are issued trunk first, then page 0 (file growth precedes page 0); a crash
-//! between them then leaks a page rather than corrupting the list, but only if the OS persisted
-//! the writes in that order, which `.none` and unsynced policies do not promise. Ordering across
-//! a crash is the WAL's job (plan 004); callers needing it call `sync` between operations.
+//! Freelist updates are issued trunk first, then page 0; a crash between them then leaks a page
+//! rather than corrupting the list, but only if the OS persisted the writes in that order, which
+//! nothing promises before a sync. The one order that is enforced: a page is named by a trunk or
+//! by `freelist_head` only when page 0 on disk covers it (`cover`). A list torn by a power cut
+//! is found and rebuilt when the database opens (`freelist_repair.zig`, ADR-0002 section 7).
+//! A failed sync latches (`sync_failed`): the kernel may have dropped the writes, so a later
+//! sync that succeeds would prove nothing, and `count_synced` must not move.
 //! In-memory state changes only after every write of an operation succeeded.
 //! Errors: bad bytes on disk are typed (`Corrupted`, `ChecksumMismatch`, `Unwritten`,
 //! `TornWrite`); wrong ids, buffer lengths or options are caller contract violations (asserted).
@@ -44,21 +54,31 @@ pub const OpenError = file.OpenError || file.ReadError || file.TryLockError ||
     file.LengthError || error{ Corrupted, ChecksumMismatch };
 pub const ReadError = file.ReadError || header.DecodeError || error{TornWrite};
 pub const WriteError = file.WriteError;
-pub const GrowError = file.PreallocateError || file.WriteError;
+pub const GrowError = file.PreallocateError;
 pub const AllocateError = file.ReadError || file.WriteError || file.PreallocateError ||
+    SyncError || error{ Corrupted, ChecksumMismatch, TornWrite };
+pub const FreeError = file.ReadError || file.WriteError || SyncError ||
     error{ Corrupted, ChecksumMismatch, TornWrite };
-pub const FreeError = file.ReadError || file.WriteError ||
-    error{ Corrupted, ChecksumMismatch, TornWrite };
-pub const SyncError = file.SyncError;
+pub const SyncError = file.SyncError || file.WriteError;
 const TrunkReadError = file.ReadError || error{Corrupted};
 
 pub const PageManager = struct {
     file: file.File,
     page_size: u32,
+    /// Pages of the file, page 0 included; page 0 on disk may name fewer (`count_published`).
     page_count: u32,
+    /// Pages whose place in the file a sync made durable: the most that page 0 may name.
+    count_synced: u32,
+    /// The count page 0 carries, durable once `sync` returned; at most `count_synced`.
+    count_published: u32,
     freelist_head: ?Id,
     wal_lsn: u64,
     page_count_max: u32,
+    /// A sync failed: every later one fails too, and `count_synced` stays.
+    sync_failed: bool,
+    /// The free list is torn and could not be rebuilt: `allocate` and `free` are `Corrupted`,
+    /// because any page they name may be in use. Set by whoever ran `freelist_repair.check`.
+    freelist_damaged: bool,
 
     /// Creates a new file holding only page 0, synced per `options.sync_policy`, and locks it
     /// exclusively. A file that already has bytes is `AlreadyExists` and left untouched.
@@ -98,9 +118,13 @@ pub const PageManager = struct {
             .file = handle,
             .page_size = options.page_size,
             .page_count = 1,
+            .count_synced = 1,
+            .count_published = 1,
             .freelist_head = null,
             .wal_lsn = 0,
             .page_count_max = options.page_count_max,
+            .sync_failed = false,
+            .freelist_damaged = false,
         };
         assert(target.page_size == options.page_size);
         assert(target.freelist_head == null);
@@ -137,18 +161,27 @@ pub const PageManager = struct {
             .file = handle,
             .page_size = file_header.page_size,
             .page_count = file_header.page_count,
+            .count_synced = file_header.page_count,
+            .count_published = file_header.page_count,
             .freelist_head = file_header.freelist_head,
             .wal_lsn = file_header.wal_lsn,
             .page_count_max = options.page_count_max,
+            .sync_failed = false,
+            .freelist_damaged = false,
         };
         assert(target.page_size == options.page_size);
         assert(target.page_count >= 1);
     }
 
-    /// Unlocks and closes the file; the manager is invalid afterwards. Does not sync.
+    /// Unlocks and closes the file; the manager is invalid afterwards. Syncs only when page 0
+    /// does not name every page yet, so that a clean close loses no page. Best effort: when that
+    /// fails, page 0 keeps the older count, as after a crash.
     pub fn close(self: *PageManager, io: Io) void {
         assert(self.page_count >= 1);
         assert(header.page_size_valid(self.page_size));
+        if (self.count_published < self.page_count) {
+            if (self.sync(io)) |_| {} else |_| {}
+        }
         self.file.unlock(io);
         self.file.close(io);
     }
@@ -186,13 +219,15 @@ pub const PageManager = struct {
     }
 
     /// Returns an id no live page uses: the most recently freed page, or a new page at the end
-    /// of the file. A reused page still holds its old bytes (a trunk image at most) until the
-    /// caller writes it; a grown page reads as `Unwritten`. Growth past `page_count_max` is
+    /// of the file, which page 0 names after the next `sync`. A reused page still holds its old
+    /// bytes (a trunk image at most) until the caller writes it; a grown page reads as
+    /// `Unwritten`. Growth past `page_count_max` is
     /// `NoSpaceLeft`; a freelist that names a page outside the file, or whose head trunk is
     /// unwritten or malformed, is `Corrupted`. On error the manager is unchanged.
     pub fn allocate(self: *PageManager, io: Io) AllocateError!Id {
         assert(self.page_count >= 1);
         assert(header.page_size_valid(self.page_size));
+        if (self.freelist_damaged) return error.Corrupted;
         var head_buf: [header.page_size_max]u8 = @splat(0);
         const head_page = self.head_slice(&head_buf);
         if (head_page) |page| try self.read_trunk_raw(io, self.freelist_head.?, page);
@@ -200,14 +235,15 @@ pub const PageManager = struct {
             return trunk_error(err);
         };
 
-        const id = popped.id orelse return self.allocate_grow(io, &head_buf);
+        const id = popped.id orelse return self.allocate_grow(io);
         if (@backingInt(id) >= self.page_count) return error.Corrupted;
         if (popped.head) |next| {
             if (@backingInt(next) >= self.page_count) return error.Corrupted;
         }
+        if (popped.head) |next| try self.cover(io, next);
         if (popped.head_dirty) try self.write_raw(io, self.freelist_head.?, head_page.?);
         if (popped.head != self.freelist_head) {
-            try self.write_file_header(io, &head_buf, self.page_count, popped.head);
+            try self.write_file_header(io, &head_buf, popped.head);
         }
         self.freelist_head = popped.head;
         assert(@backingInt(id) >= 1);
@@ -218,8 +254,9 @@ pub const PageManager = struct {
     /// Returns page `id` to the freelist. The page's contents are dead from here on. Preconditions:
     /// `0 < id < page_count`; the page is live (not already free: a double free of the head or
     /// of a page in the head trunk is asserted, one deeper in the list is not detectable here).
-    /// Never needs new space. Errors: the head trunk is unwritten or malformed (`Corrupted`,
-    /// `ChecksumMismatch`). On error the manager is unchanged.
+    /// Never needs new space. Syncs first when page 0 does not name `id` yet. Errors: the head
+    /// trunk is unwritten or malformed (`Corrupted`, `ChecksumMismatch`). On error the manager
+    /// is unchanged.
     pub fn free(self: *PageManager, io: Io, id: Id) FreeError!void {
         assert(@backingInt(id) >= 1);
         assert(@backingInt(id) < self.page_count);
@@ -234,8 +271,10 @@ pub const PageManager = struct {
     pub fn free_at(self: *PageManager, io: Io, id: Id, lsn: u64) FreeError!void {
         assert(@backingInt(id) >= 1);
         assert(@backingInt(id) < self.page_count);
+        if (self.freelist_damaged) return error.Corrupted;
         const stamp = @max(self.wal_lsn, lsn);
         assert(stamp >= self.wal_lsn);
+        try self.cover(io, id);
         var head_buf: [header.page_size_max]u8 = @splat(0);
         var freed_buf: [header.page_size_max]u8 = @splat(0);
         const head_page = self.head_slice(&head_buf);
@@ -254,7 +293,7 @@ pub const PageManager = struct {
             .freed_page => try self.write_raw(io, id, freed_page),
         }
         if (released.head != self.freelist_head) {
-            try self.write_file_header(io, &freed_buf, self.page_count, released.head);
+            try self.write_file_header(io, &freed_buf, released.head);
         }
         self.freelist_head = released.head;
         assert(self.freelist_head != null);
@@ -264,18 +303,16 @@ pub const PageManager = struct {
     /// `allocate`, which reuses freed pages first). For redo, which must write a page id the
     /// file does not have yet. The new pages read as `Unwritten` and belong to nobody, so they
     /// are not on the freelist: a caller that ends up not using one leaks it. A `count` at or
-    /// below `page_count` changes nothing. Growth past `page_count_max` is `NoSpaceLeft`. Space
-    /// is reserved first, then published in page 0; on error `page_count` and page 0 are
-    /// unchanged, but the file may already be longer (the reserved space is not given back).
+    /// below `page_count` changes nothing. Growth past `page_count_max` is `NoSpaceLeft`. Page 0
+    /// names the new pages after the next `sync`. On error `page_count` is unchanged, but the
+    /// file may already be longer (the reserved space is not given back).
     /// Precondition: `count >= 1`.
     pub fn ensure_page_count(self: *PageManager, io: Io, count: u32) GrowError!void {
         assert(count >= 1);
         assert(self.page_count >= 1);
         if (count <= self.page_count) return;
         if (count > self.page_count_max) return error.NoSpaceLeft;
-        var scratch: [header.page_size_max]u8 = @splat(0);
         try self.file.preallocate(io, @as(u64, count) * self.page_size);
-        try self.write_file_header(io, &scratch, count, self.freelist_head);
         self.page_count = count;
         assert(self.page_count >= 2);
         assert(self.page_count <= self.page_count_max);
@@ -298,16 +335,58 @@ pub const PageManager = struct {
         self.wal_lsn = lsn; // `write_file_header` reads it; restored on error.
         errdefer self.wal_lsn = previous;
 
-        try self.write_file_header(io, &scratch, self.page_count, self.freelist_head);
+        try self.write_file_header(io, &scratch, self.freelist_head);
         assert(self.wal_lsn == lsn);
         assert(self.wal_lsn >= previous);
     }
 
-    /// Makes every completed write durable per the file's `SyncPolicy` (a no-op for `.none`).
+    /// Makes every completed write durable per the file's `SyncPolicy` (a no-op for `.none`),
+    /// then page 0 name every page: one file sync, and a page 0 write and a second sync when the
+    /// file grew since page 0 was last written. A failed sync is never retried: every later one
+    /// fails with `InputOutput`.
     pub fn sync(self: *PageManager, io: Io) SyncError!void {
         assert(self.page_count >= 1);
         assert(header.page_size_valid(self.page_size));
-        try self.file.sync(io);
+        try self.sync_writes(io);
+        if (self.count_published == self.page_count) return;
+        var scratch: [header.page_size_max]u8 = @splat(0);
+        try self.write_file_header(io, &scratch, self.freelist_head);
+        try self.sync_writes(io);
+        assert(self.count_published == self.page_count);
+    }
+
+    /// The first half of `sync`: every completed write is durable, but page 0 may name fewer
+    /// pages than the file has. Enough when WAL redo would grow the count again.
+    pub fn sync_writes(self: *PageManager, io: Io) SyncError!void {
+        assert(self.count_published <= self.count_synced);
+        assert(self.count_synced <= self.page_count);
+        if (self.sync_failed) return error.InputOutput;
+        self.file.sync(io) catch |err| {
+            if (err != error.Canceled) self.sync_failed = true; // Canceled says nothing.
+            return err;
+        };
+        self.count_synced = self.page_count;
+    }
+
+    /// Makes `head` the free list, once every trunk written for it is durable, and page 0 with
+    /// it. For `freelist_repair.rebuild`; the old list is forgotten, not freed.
+    pub fn replace_freelist(self: *PageManager, io: Io, head: ?Id) SyncError!void {
+        assert(!self.freelist_damaged);
+        assert(self.page_count >= 1);
+        try self.sync(io); // Also names every page of the file, `head` included.
+        var scratch: [header.page_size_max]u8 = @splat(0);
+        try self.write_file_header(io, &scratch, head);
+        self.freelist_head = head;
+        try self.sync(io);
+    }
+
+    /// Page 0 on disk names page `id` when this returns, so that the free list may.
+    fn cover(self: *PageManager, io: Io, id: Id) SyncError!void {
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.page_count);
+        if (@backingInt(id) < self.count_published) return;
+        try self.sync(io);
+        assert(@backingInt(id) < self.count_published);
     }
 
     fn head_slice(self: *const PageManager, buf: *[header.page_size_max]u8) ?[]u8 {
@@ -316,19 +395,14 @@ pub const PageManager = struct {
         return if (self.freelist_head != null) buf[0..self.page_size] else null;
     }
 
-    /// Grows the file by one page: reserve the space, then publish it in page 0.
-    fn allocate_grow(
-        self: *PageManager,
-        io: Io,
-        scratch: *[header.page_size_max]u8,
-    ) AllocateError!Id {
+    /// Grows the file by one page; `sync` names it in page 0.
+    fn allocate_grow(self: *PageManager, io: Io) AllocateError!Id {
         assert(self.freelist_head == null);
         assert(self.page_count >= 1);
         if (self.page_count >= self.page_count_max) return error.NoSpaceLeft;
         const new_count = self.page_count + 1;
         assert(new_count <= self.page_count_max);
         try self.file.preallocate(io, @as(u64, new_count) * self.page_size);
-        try self.write_file_header(io, scratch, new_count, null);
         const id: Id = @fromBackingInt(self.page_count);
         self.page_count = new_count;
         assert(@backingInt(id) == self.page_count - 1);
@@ -353,24 +427,26 @@ pub const PageManager = struct {
         try self.file.writeAtAll(io, page, self.page_offset(id));
     }
 
-    /// Writes page 0 using the first `page_size` bytes of `scratch` (overwritten entirely).
+    /// Writes page 0 using the first `page_size` bytes of `scratch` (overwritten entirely). It
+    /// names the pages the last sync covered, never more.
     fn write_file_header(
         self: *PageManager,
         io: Io,
         scratch: *[header.page_size_max]u8,
-        page_count: u32,
         freelist_head: ?Id,
     ) file.WriteError!void {
-        assert(page_count >= self.page_count);
-        assert(page_count <= self.page_count_max or page_count == self.page_count);
+        assert(self.count_published <= self.count_synced);
+        assert(self.count_synced <= self.page_count);
+        if (freelist_head) |head| assert(@backingInt(head) < self.count_synced);
         const page = scratch[0..self.page_size];
         header.encode_file_header(page, .{
             .page_size = self.page_size,
-            .page_count = page_count,
+            .page_count = self.count_synced,
             .freelist_head = freelist_head,
             .wal_lsn = self.wal_lsn,
         });
         try self.file.writeAtAll(io, page, 0);
+        self.count_published = self.count_synced;
     }
 
     fn page_offset(self: *const PageManager, id: Id) u64 {
@@ -422,4 +498,5 @@ test {
     _ = @import("manager_wal_lsn_test.zig");
     _ = @import("manager_free_at_test.zig");
     _ = @import("freelist_lsn_test.zig");
+    _ = @import("manager_sync_test.zig");
 }

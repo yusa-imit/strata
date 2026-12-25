@@ -210,6 +210,7 @@ fn trees_open(fixture: *Fixture, gpa: std.mem.Allocator) !void {
     try Writer.init(&fixture.writer, io, gpa, fixture.dir, .{
         .segments_max = wal_segments_max,
         .sync_policy = .none,
+        .tail_rule = .commit_frames,
         .segment_bytes_max = wal_segment_bytes_max,
     });
     assert(fixture.get.pool.pinned_count() == 0);

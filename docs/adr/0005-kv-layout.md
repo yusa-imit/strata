@@ -101,7 +101,7 @@ Steps under a syncing policy (`.none` issues no sync, as in ADR-0003 §9):
 | C2 | `PageManager.create(pages.db)`: lock, page 0 (`wal_lsn 0`) | file sync (inside) |
 | C3 | make `wal` | `sync_dir(sub_path)`: `pages.db` and `wal` are durable names |
 | C4 | `Writer.init(wal)`: segment 1 | segment sync and `sync_dir(wal)` (inside) |
-| C5 | `Tree.create` unlogged: page 1 = empty leaf; `pool.flushAll` | `PageManager.sync` |
+| C5 | `Tree.create` unlogged: page 1 = empty leaf; `pool.flushAll` | `PageManager.sync`: the leaf first, then page 0 with `page_count == 2` (ADR-0002 §7) |
 | C6 | `attach`, gate on (§7), return | — |
 
 The **completion marker** is a valid root at page 1. C5 runs only after C4's syncs, so a valid
@@ -113,7 +113,7 @@ root implies a durable log directory with a live segment. Half-created states:
 | C2 partial | `pages.db` empty or shorter than page 0 | `Corrupted` (ADR-0002 §5) |
 | C2, before C3's sync | `wal` without `pages.db` | `Corrupted` (§1: entries, no page file) |
 | C2–C4 | `page_count == 1` | `Corrupted` (no root) |
-| C5 partial | `page_count >= 2`, page 1 `Unwritten` or torn | `Corrupted` (§2; no repair) |
+| C5 partial | `page_count == 1` and a longer file | `Corrupted` (no root) |
 | C5 | complete database | opens |
 
 A torn page 0 at C2 cannot be `ChecksumMismatch`. The file was empty and page 0's non-zero
@@ -140,18 +140,24 @@ because removing files `kv` cannot prove it made would be data loss.
    `K = 0` (no commit point) it cuts segment 1 to its header and deletes newer segments, so
    `Writer.init` reports `last_lsn == 0`. Pass 2
    `Recovery.replay(from = R)` into `PageRedo` (`PageRedo.init` / `apply_target`) applies every
-   frame `<= K`.
+   frame `<= K`. `Recovery.sync_log` runs between the two passes, so no page is ever written from
+   a frame that a power cut could still take away (ADR-0003 §10).
 6. `PageManager.sync`: redo writes are not synced by `PageRedo`. Then the root check (§2).
 7. `Writer.init(wal)`. `RecoveryRequired` here means another process touched the log under our
    lock, and is `Corrupted`. Assert `writer.last_lsn == K`.
 8. `BufferPool.init`, `pool.set_durable_lsn(K)` (gate on), `Tree.open(pool, root = 1, frees,
-   value_buf)`, `attach(writer, track)`, `Checkpoint.init`.
+   value_buf)`, `attach(writer, track)`, `Checkpoint.init`, and `Checkpoint.adopt(R)` when
+   `R != 0`.
+9. `free_list.settle`, before the first write: the free list is used as it is, rebuilt when a
+   power cut tore it, or marked unusable when the tree is damaged as well (ADR-0002 §7).
+   `Db.free_list_state` says which.
 
 `frame.Type.commit` and `Recovery.truncate_after` are proposed additions (§8); they do not
 exist in v0.6.0.
 
 **Idempotence.** Steps 1–4 change nothing. Step 5 is idempotent: redo by page lsn, tail repair
-and truncation re-create the same state when crashed. A crash between 5 and 6 replays again.
+and truncation re-create the same state when crashed. A crash between 5 and 6 replays again. A
+crash in step 9 leaves a list that step 9 finds torn again, or a sound one.
 **Why this order:** redo must finish before the pool can cache a page, and before the writer
 appends past the old tail.
 
@@ -249,6 +255,14 @@ the pool.
 "Survives" means every write whose call returned is visible after `open`. A write whose call
 returned an error may or may not be visible. No partial batch is ever visible.
 
+Under every policy but `.none`, "survives" also means that the database opens and takes writes,
+whatever part of the unsynced changes the disk kept: any sector of a file may hold any version it
+had since the file's last sync, and its length and its name in the directory may be old or new
+on their own. The orders that this rests on are ADR-0002 §7 (growth, free list) and ADR-0003 §9
+and §10 (commit points, recovery, reclaim). `testing/kv_power_test.zig` checks them against a
+model of such a disk. A model is not a power cut: a drive that lies about a flush is outside it.
+Under `.none` a power cut may leave a database that does not open.
+
 - **Latch.** A failed append or sync latches the writer (ADR-0003 §9). An error after the first
   op of a group touched a page latches the `Db` too: `pool.discardAll()`, then every later
   call is `Failed` until reopen. Reopen recovers to the last commit point.
@@ -261,6 +275,8 @@ returned an error may or may not be visible. No partial batch is ever visible.
 - **Log bound.** At the start of each mutating op, if `writer.live_count >= wal_segments_max −
   1`, `Db` first runs `checkpoint` (run plus reclaim), so the checkpoint frame always has
   room. **Why:** without the headroom, `SegmentLimit` could block the checkpoint that clears it.
+  A clean `Db` can be that full too, when a crash cut the last reclaim short: it has nothing to
+  checkpoint, and finishes the reclaim.
 
 *Testable:* a "commit skips sync" mutant fails the crash model. A "gate = writer.durable_lsn"
 mutant fails the mid-batch rotation test. A failing `free_at` leaves the next `put`'s pages
@@ -294,9 +310,10 @@ fallback** named in plan 006 Risks.
 - **Group.** A group is one `put`, one `delete`, or one `WriteBatch.commit`. Ops run through the
   unchanged tree: one `page_images` frame per op, overflow chains first (rule C). Then `Db`
   appends one `commit` frame with `first_lsn` = the writer's `next_lsn` at group start, and
-  commits it. A group that appended no `page_images` frame (an absent-key `delete`, an empty
-  or no-op batch) appends no `commit` frame and is not a commit point; `first_lsn < lsn` holds
-  otherwise. A group can still hit `SegmentLimit` mid-way (the §7 headroom is checked once per
+  commits it. The writer makes the group's frames durable before it writes the `commit` frame
+  (`TailRule.commit_frames`, ADR-0003 §9), so a commit is two syncs. A group that appended no
+  `page_images` frame (an absent-key `delete`, an empty or no-op batch) appends no `commit` frame
+  and is not a commit point; `first_lsn < lsn` holds otherwise. A group can still hit `SegmentLimit` mid-way (the §7 headroom is checked once per
   op, and an open group cannot be reclaimed): that latches the `Db` like `HeightLimit`. Pages
   popped or grown by an uncommitted group leak after a crash, which is safe (ADR-0002 §7).
 - **Commit points** are `commit` frames and `checkpoint` frames. `Checkpoint.run` runs only
@@ -466,9 +483,12 @@ source variant group.
 - No meta page and no page-0 image path.
 
 **Costs.**
-- Every write appends a 25-byte `commit` frame on top of its page images.
+- Every write appends a 25-byte `commit` frame on top of its page images, and syncs the log twice.
+  Callers that can group writes should: a `WriteBatch` costs the same two syncs.
 - `open` reads the log from `R` twice, plus once more in `Writer.init`; the PRD §5 replay
   floor (< 5 s per GB) applies per pass.
+- The first `open` after a power cut that tore the free list reads the whole tree: 0.5 s for a
+  940 MB file from the page cache, the speed of the disk otherwise.
 - A batch's pages pin pool memory until commit: 66 MiB at 64 KiB with 64 ops.
 - Half-created directories need a human to remove them.
 

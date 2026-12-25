@@ -49,6 +49,7 @@ pub const Env = struct {
         errdefer env.pm.close(testing.io);
 
         try env.pm.ensure_page_count(testing.io, page_count);
+        try env.pm.sync(testing.io); // Page 0 names them all.
         try redo.PageRedo.init(&env.redo, testing.allocator, &env.pm);
         env.size = size;
     }
