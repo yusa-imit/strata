@@ -70,6 +70,7 @@ pub const ReserveError = error{
 pub fn is_open(handle: Io.File.Handle) bool {
     comptime assert(Io.File.Handle == Io.Dir.Handle);
     if (comptime is_windows) return handle != std.os.windows.INVALID_HANDLE_VALUE;
+    comptime assert(@typeInfo(Io.File.Handle).int.signedness == .signed);
     return handle >= 0;
 }
 
