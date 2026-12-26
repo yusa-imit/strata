@@ -93,6 +93,21 @@ pub const PageManager = struct {
         sub_path: []const u8,
         options: Options,
     ) CreateError!void {
+        try create_unfinished(target, io, dir, sub_path, options, 0);
+        assert(target.wal_lsn == 0);
+        assert(target.page_count == 1);
+    }
+
+    /// `create`, with a page 0 that names a log from the start: a file whose pages come from
+    /// somewhere else, and which is not complete before `detach_log`. 0 for none.
+    pub fn create_unfinished(
+        target: *PageManager,
+        io: Io,
+        dir: Io.Dir,
+        sub_path: []const u8,
+        options: Options,
+        wal_lsn: u64,
+    ) CreateError!void {
         assert(header.page_size_valid(options.page_size));
         assert(options.page_count_max >= 1);
         const handle = try file.File.open(io, dir, sub_path, .{
@@ -111,7 +126,7 @@ pub const PageManager = struct {
             .page_size = options.page_size,
             .page_count = 1,
             .freelist_head = null,
-            .wal_lsn = 0,
+            .wal_lsn = wal_lsn,
         };
         header.encode_file_header(page, file_header);
         try handle.writeAtAll(io, page, 0);
@@ -123,7 +138,7 @@ pub const PageManager = struct {
             .count_synced = 1,
             .count_published = 1,
             .freelist_head = null,
-            .wal_lsn = 0,
+            .wal_lsn = wal_lsn,
             .log_start_lsn = 0,
             .page_count_max = options.page_count_max,
             .sync_failed = false,

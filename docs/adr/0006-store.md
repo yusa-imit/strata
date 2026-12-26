@@ -193,6 +193,17 @@ each of them would look like a disk that has failed. Waiting for the turn can be
 page of the snapshot has is `Corrupted` and not an assertion: a consumer gets there by following a
 link in a damaged page.
 
+### 10. Copies
+
+`Snapshot.copy_to` writes one commit into a new file, for a backup while others read and write. The
+copy is what `close` leaves: a page file without a log. Pages on the free list have zeros in it,
+because nobody may ever have written them. Page 0 of the copy names a log from the start, one that
+does not exist, until every page is durable, so a copy that was cut short is `Corrupted` and does
+not pass for a new store. (Before its first sync the file may be empty. Then it is what any empty
+file is, and only `Options.create` makes a store of it.) The next log of the copy begins between
+`2^50` and `2^51` after the snapshot, at a random place, so the two stores cannot take each other's
+logs for their own.
+
 ## How it is tested
 
 - `store_power_test.zig` runs random transactions, savepoints and readers beside a model, with failing
@@ -201,6 +212,7 @@ link in a damaged page.
   the next process still sees it. Each cut is opened in 17 of the states it may have left. In
   36,000 such states no commit was missing and nothing was there that was not committed. Breaking
   one rule of sections 3, 6 and 7 in the code, thirteen in turn, made a test fail each time.
+- `copy_power_test.zig` cuts the power at every change that a copy makes to the disk.
 - `store_threads_test.zig` has five readers check that all pages of a group carry one number while
   three writers change them, with a cache that is far too small.
 
