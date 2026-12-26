@@ -3,6 +3,7 @@
 //! Steps:
 //!   zig build            - build library + CLI
 //!   zig build test       - run all unit tests and the tidy checks
+//!   zig build check      - compile the unit tests for any target, without running them
 //!   zig build bench      - run benchmarks (always built with `.fast`)
 //!   zig build docs       - generate API docs into zig-out/docs
 //!
@@ -22,6 +23,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     const mod_tests = addTestStep(b, mod, exe, test_step);
+    addCheckStep(b, mod);
     addTidyStep(b, test_step);
     addBenchStep(b, mod, target, test_step);
     addDocsStep(b, mod_tests);
@@ -78,6 +80,14 @@ fn addTestStep(
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     return mod_tests;
+}
+
+/// Compiles the whole library, which the CLI uses only a small part of. CI runs it for each
+/// target that it has no machine for.
+fn addCheckStep(b: *std.Build, mod: *std.Build.Module) void {
+    const tests = b.addTest(.{ .name = "check", .root_module = mod });
+    const check_step = b.step("check", "Compile the unit tests without running them");
+    check_step.dependOn(&tests.step);
 }
 
 /// Tidy lint (Tiger Style mechanical checks) — always runs as part of `test`, together with

@@ -29,6 +29,7 @@ const posix = std.posix;
 
 const is_linux = builtin.os.tag == .linux;
 const is_darwin = builtin.os.tag.isDarwin();
+const is_windows = builtin.os.tag == .windows;
 
 /// Bound on consecutive `EINTR` results before a primitive gives up on retrying.
 const intr_retries_max: u32 = 16;
@@ -63,6 +64,15 @@ pub const ReserveError = error{
     FileTooBig,
     InputOutput,
 };
+
+/// False for the value that the OS gives instead of a file or directory it could not open. A handle
+/// is a number on POSIX and a pointer on Windows, so nobody else compares it with anything.
+pub fn is_open(handle: Io.File.Handle) bool {
+    comptime assert(Io.File.Handle == Io.Dir.Handle);
+    if (comptime is_windows) return handle != std.os.windows.INVALID_HANDLE_VALUE;
+    comptime assert(@typeInfo(Io.File.Handle).int.signedness == .signed);
+    return handle >= 0;
+}
 
 /// `fdatasync` where the OS has it (Linux); `Io.File.sync` elsewhere.
 pub fn sync_data(io: Io, handle: Io.File) Io.File.SyncError!void {
@@ -118,8 +128,8 @@ pub fn sync_full(io: Io, handle: Io.File) Io.File.SyncError!void {
 /// handle is `dir`'s own descriptor, which is never closed or modified here. A no-op on
 /// Windows. The caller applies its `SyncPolicy` (`.none` skips this call).
 pub fn sync_dir(io: Io, dir: Io.Dir) Io.File.SyncError!void {
-    if (comptime builtin.os.tag == .windows) return;
-    assert(dir.handle >= 0);
+    if (comptime is_windows) return;
+    assert(is_open(dir.handle));
     const as_file: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
     assert(as_file.handle == dir.handle);
     try as_file.sync(io);

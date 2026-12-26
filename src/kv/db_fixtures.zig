@@ -8,6 +8,7 @@ const testing = std.testing;
 const Io = std.Io;
 const file_mod = @import("../file/file.zig");
 const db_mod = @import("db.zig");
+const platform = @import("../file/platform.zig");
 
 pub const Db = db_mod.Db;
 pub const Options = db_mod.Options;
@@ -140,7 +141,7 @@ pub fn crash_copy(dir: Io.Dir, from: []const u8, to: []const u8) !void {
 /// How many entries `<sub>/wal` has.
 pub fn wal_count(dir: Io.Dir, sub: []const u8) !u32 {
     assert(sub.len >= 1);
-    assert(dir.handle >= 0);
+    assert(platform.is_open(dir.handle));
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/wal", .{sub});
     var wal = try dir.openDir(testing.io, path, .{ .iterate = true });
@@ -155,7 +156,7 @@ pub fn wal_count(dir: Io.Dir, sub: []const u8) !u32 {
 /// The bytes of `<sub>/pages.db`; the caller frees them.
 pub fn pages_bytes(dir: Io.Dir, sub: []const u8) ![]u8 {
     assert(sub.len >= 1);
-    assert(dir.handle >= 0);
+    assert(platform.is_open(dir.handle));
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/pages.db", .{sub});
     return dir.readFileAlloc(testing.io, path, testing.allocator, .limited(64 << 20));

@@ -101,7 +101,7 @@ pub const Recovery = struct {
         options: segment.Options,
     ) ReplayError!?Lsn {
         assert(options.segments_max >= 1);
-        assert(dir.handle >= 0);
+        assert(platform.is_open(dir.handle));
         var rd: reader.Reader = undefined;
         try reader.Reader.open(&rd, io, gpa, dir, options);
         defer rd.deinit(io, gpa);
@@ -159,7 +159,7 @@ pub const Recovery = struct {
         options: segment.Options,
     ) ReplayError!void {
         assert(options.segments_max >= 1);
-        assert(dir.handle >= 0);
+        assert(platform.is_open(dir.handle));
         if (options.sync_policy == .none) return;
         const found = try tail.find(io, gpa, dir, options);
         const buf = try gpa.alloc(u8, copy_bytes);

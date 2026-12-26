@@ -25,6 +25,7 @@ const Reclaim = @import("../wal/reclaim.zig").Reclaim;
 const recovery = @import("../wal/recovery.zig");
 const segment = @import("../wal/segment.zig");
 const writer_mod = @import("../wal/writer.zig");
+const platform = @import("../file/platform.zig");
 
 const Disk = power_cut.Disk;
 const Writer = writer_mod.Writer;
@@ -426,7 +427,7 @@ const Run = struct {
 
     /// Repairs the log in `dir` and compares its records with the model.
     fn replay(run: *Run, over: Io, dir: Io.Dir) !void {
-        assert(dir.handle >= 0);
+        assert(platform.is_open(dir.handle));
         assert(run.acknowledged <= run.records.items.len);
         run.replayed = 0;
         run.snapshot_rest = 0;
@@ -510,7 +511,7 @@ fn segment_options(rule: segment.TailRule) segment.Options {
 
 /// Whether the rule that takes every intact frame for a proof would refuse the log in `dir`.
 fn has_hole(dir: Io.Dir) !bool {
-    assert(dir.handle >= 0);
+    assert(platform.is_open(dir.handle));
     assert(segment.TailRule.every_frame.proves(.record));
     var rd: reader.Reader = undefined;
     reader.Reader.open(&rd, io, gpa, dir, segment_options(.every_frame)) catch |err| switch (err) {
