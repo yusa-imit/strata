@@ -1,0 +1,505 @@
+//! The transaction that writes (ADR-0006 section 6). There is one at a time; `Store.begin_write`
+//! gives it out, `commit` or `rollback` ends it.
+//!
+//! The first change of a page makes a copy that only this transaction sees, so nobody else ever
+//! meets a page that is half changed, and `rollback` frees the copies and is done. `commit` puts
+//! the copies into the log and syncs once; only then do they become versions that others see.
+//!
+//! More changed pages than `Options.transaction_pages_max` wait in the log: `spill` puts them there
+//! before the commit, in frames that count for nothing unless a commit names them. A page that is
+//! needed again is read back, and written once more if it changes again.
+//!
+//! Free pages: ids that nobody uses are in the trunk list of `page/freelist.zig`, whose pages
+//! change like any other here, with the head in the meta page. So allocating and freeing roll back
+//! too.
+//!
+//! Errors: a call that fails leaves the pages it was given as they were, but a caller that was in
+//! the middle of changing several must roll back, or go back to a savepoint. After a `commit` that
+//! failed, `rollback` is the only call left.
+//! Allocation: one buffer per changed page and the table of them, from the store's `gpa`.
+//! Thread-safety: one thread at a time.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Io = std.Io;
+const header = @import("../page/header.zig");
+const freelist = @import("../page/freelist.zig");
+const frame = @import("../wal/frame.zig");
+const disk_mod = @import("disk.zig");
+const errors = @import("errors.zig");
+const Meta = @import("meta.zig").Meta;
+const meta_page = @import("meta.zig");
+const savepoint = @import("savepoint.zig");
+const store_mod = @import("store.zig");
+const write_back = @import("write_back.zig");
+
+const Lsn = frame.Lsn;
+const Error = errors.Error;
+const Store = store_mod.Store;
+const View = store_mod.View;
+const Image = disk_mod.Image;
+
+/// A page this transaction has changed.
+pub const Page = struct {
+    /// Empty while the page is only in the log.
+    bytes: []u8,
+    /// The last image of it that this transaction put into the log, or 0.
+    at: Lsn,
+    /// `bytes` is newer than that image, or there is none.
+    dirty: bool,
+    pins: u32,
+    /// The savepoint it was last changed under; see `savepoint.zig`.
+    level: u32,
+};
+
+/// A page held for changing.
+pub const Edit = struct {
+    id: u32,
+    /// The whole page; the caller's part begins at `store.page_header_size`.
+    bytes: []u8,
+};
+
+const State = enum { open, failed, done };
+
+pub const Transaction = struct {
+    store: *Store,
+    /// The commit it builds on.
+    base: Lsn,
+    meta: Meta,
+    pages: std.AutoHashMapUnmanaged(u32, Page),
+    /// Pages with bytes in memory.
+    resident: u32,
+    /// The first frame with an image of this transaction, or 0.
+    first_lsn: Lsn,
+    points: savepoint.Points,
+    state: State,
+
+    /// For `Store.begin_write`.
+    pub fn begin(self: *Transaction, io: Io, store: *Store) Error!void {
+        assert(store.writing);
+        const base = store.committed; // Only the one who has the turn changes it.
+        const view = try store.read(io, @backingInt(meta_page.id), base);
+        defer store.release(io, view);
+
+        self.* = .{
+            .store = store,
+            .base = base,
+            .meta = try Meta.decode(view.bytes),
+            .pages = .empty,
+            .resident = 0,
+            .first_lsn = 0,
+            .points = .empty,
+            .state = .open,
+        };
+        assert(self.meta.page_count >= meta_page.page_count_min);
+    }
+
+    /// Page `id` with the changes of this transaction, to be released. A later `write` of the page
+    /// gives it other bytes, so whoever holds this view then has the old ones.
+    pub fn read(self: *Transaction, io: Io, id: u32) Error!View {
+        assert(self.state == .open);
+        if (id >= self.meta.page_count) return error.Corrupted; // A link to nowhere.
+        const page = self.pages.getPtr(id) orelse return self.store.read(io, id, self.base);
+        try self.fetch(io, id, page);
+        page.pins += 1;
+        assert(page.bytes.len == self.store.page_size);
+        return .{ .id = id, .bytes = page.bytes, .slot = store_mod.slot_none };
+    }
+
+    /// Page `id` to be changed in place, and released.
+    pub fn write(self: *Transaction, io: Io, id: u32) Error!Edit {
+        assert(self.state == .open);
+        assert(id != @backingInt(meta_page.id)); // It changes with `create` and `free`.
+        if (id >= self.meta.page_count) return error.Corrupted;
+        if (self.pages.getPtr(id)) |page| {
+            try self.fetch(io, id, page);
+            try self.points.before_change(self, id, page);
+        } else {
+            const view = try self.store.read(io, id, self.base);
+            defer self.store.release(io, view);
+
+            const page = try self.add(io, id);
+            @memcpy(page.bytes, view.bytes);
+        }
+        return self.pin(id);
+    }
+
+    pub fn release(self: *Transaction, io: Io, view: View) void {
+        assert(self.state == .open);
+        if (view.slot != store_mod.slot_none) return self.store.release(io, view);
+        const page = self.pages.getPtr(view.id).?;
+        assert(page.pins >= 1);
+        assert(view.bytes.len == self.store.page_size);
+        page.pins -= 1;
+    }
+
+    pub fn release_edit(self: *Transaction, edit: Edit) void {
+        const page = self.pages.getPtr(edit.id).?;
+        assert(page.pins >= 1);
+        assert(page.bytes.ptr == edit.bytes.ptr);
+        page.pins -= 1;
+    }
+
+    /// A page that nobody uses, zeroed, to be filled and released. `NoSpaceLeft` when the store has
+    /// `Options.page_count_max` pages already.
+    pub fn create(self: *Transaction, io: Io, page_type: u8) Error!Edit {
+        assert(self.state == .open);
+        assert(page_type >= store_mod.page_type_min);
+        const id = try self.allocate(io);
+        const edit = try self.blank(io, id);
+        header.poke_type(edit.bytes, @fromBackingInt(page_type));
+        return edit;
+    }
+
+    /// Nobody uses page `id` any more. It must not be held.
+    pub fn free(self: *Transaction, io: Io, id: u32) Error!void {
+        assert(self.state == .open);
+        assert(id >= store_mod.page_id_first);
+        assert(id < self.meta.page_count);
+        const page_id: header.Id = @fromBackingInt(id);
+        const head = self.meta.free_head orelse return self.free_first(io, page_id, null);
+        const view = try self.read(io, @backingInt(head));
+        const is_full = freelist.is_full(view.bytes);
+        self.release(io, view);
+        if (is_full) return self.free_first(io, page_id, head);
+        const trunk = try self.write(io, @backingInt(head));
+        defer self.release_edit(trunk);
+
+        const freed = freelist.free(head, trunk.bytes, page_id, self.store.scratch, 0) catch |err| {
+            return errors.map(err);
+        };
+        assert(freed.written == .head_page);
+        self.meta.free_count += 1;
+        self.forget(id);
+    }
+
+    /// Page `id` becomes the first trunk of the list, before `next`.
+    fn free_first(self: *Transaction, io: Io, id: header.Id, next: ?header.Id) Error!void {
+        const edit = try self.blank(io, @backingInt(id));
+        defer self.release_edit(edit);
+
+        freelist.format_trunk(edit.bytes, id, next, 0);
+        self.meta.free_head = id;
+        self.meta.free_count += 1;
+        assert(self.meta.free_count <= self.meta.page_count);
+    }
+
+    /// The content of a page that was freed does not matter, unless a savepoint may want it back.
+    fn forget(self: *Transaction, id: u32) void {
+        const page = self.pages.get(id) orelse return;
+        assert(page.pins == 0);
+        if (self.points.level() > 0) return;
+        if (page.bytes.len > 0) self.drop_bytes(self.pages.getPtr(id).?);
+        assert(self.pages.remove(id));
+    }
+
+    /// The id of a page that nobody uses, whose bytes are still what they were.
+    fn allocate(self: *Transaction, io: Io) Error!u32 {
+        const page_count = self.meta.page_count;
+        const head = self.meta.free_head orelse {
+            if (page_count >= self.store.options.page_count_max) return error.NoSpaceLeft;
+            self.meta.page_count += 1;
+            return page_count;
+        };
+        const trunk = try self.write(io, @backingInt(head));
+        defer self.release_edit(trunk);
+
+        const popped = freelist.allocate(head, trunk.bytes, 0) catch |err| return errors.map(err);
+        const id = @backingInt(popped.id.?);
+        const next: u32 = if (popped.head) |next| @backingInt(next) else 0;
+        if (id < store_mod.page_id_first or id >= page_count) return error.Corrupted;
+        if (next == @backingInt(meta_page.id) or next >= page_count) return error.Corrupted;
+        self.meta.free_head = popped.head;
+        self.meta.free_count -= 1;
+        if ((self.meta.free_head == null) != (self.meta.free_count == 0)) return error.Corrupted;
+        assert(id != @backingInt(meta_page.id));
+        return id;
+    }
+
+    /// Page `id` with nothing in it, whatever it was before, held.
+    fn blank(self: *Transaction, io: Io, id: u32) Error!Edit {
+        assert(id >= 1);
+        if (self.pages.getPtr(id)) |page| {
+            try self.points.before_change(self, id, page);
+            if (page.bytes.len == 0) try self.give_bytes(page);
+        } else _ = try self.add(io, id);
+        const edit = self.pin(id);
+        @memset(edit.bytes, 0);
+        assert(edit.id == id);
+        return edit;
+    }
+
+    fn pin(self: *Transaction, id: u32) Edit {
+        const page = self.pages.getPtr(id).?;
+        assert(page.bytes.len == self.store.page_size);
+        assert(page.level == self.points.level());
+        page.dirty = true;
+        page.pins += 1;
+        return .{ .id = id, .bytes = page.bytes };
+    }
+
+    /// A buffer for page `id`, which this transaction has not changed yet.
+    fn add(self: *Transaction, io: Io, id: u32) Error!*Page {
+        assert(self.pages.get(id) == null);
+        try self.make_room(io);
+        try self.pages.ensureUnusedCapacity(self.store.gpa, 1);
+        var page: Page = .{ .bytes = &.{}, .at = 0, .dirty = true, .pins = 0, .level = 0 };
+        page.level = self.points.level();
+        try self.give_bytes(&page);
+        errdefer self.drop_bytes(&page);
+
+        try self.points.note_new(self.store.gpa, id);
+        self.pages.putAssumeCapacityNoClobber(id, page);
+        return self.pages.getPtr(id).?;
+    }
+
+    /// Makes sure that the bytes of a changed page are in memory.
+    fn fetch(self: *Transaction, io: Io, id: u32, page: *Page) Error!void {
+        if (page.bytes.len > 0) return;
+        assert(page.pins == 0);
+        assert(!page.dirty);
+        assert(page.at != 0);
+        try self.make_room(io); // Changes no entry's place: nothing is added.
+        try self.give_bytes(page);
+        errdefer self.drop_bytes(page);
+
+        try self.read_image(io, id, page.at, page.bytes);
+    }
+
+    /// Reads an image that this transaction has put into the log.
+    pub fn read_image(self: *Transaction, io: Io, id: u32, at: Lsn, buf: []u8) Error!void {
+        assert(at >= self.first_lsn);
+        assert(buf.len == self.store.page_size);
+        const disk = &self.store.disk.?;
+        const place = try disk.locate(io, id, at);
+        try disk.read(io, id, place, buf);
+    }
+
+    pub fn give_bytes(self: *Transaction, page: *Page) Error!void {
+        assert(page.bytes.len == 0);
+        page.bytes = try self.store.gpa.alloc(u8, self.store.page_size);
+        self.resident += 1;
+        assert(page.bytes.len == self.store.page_size);
+    }
+
+    pub fn drop_bytes(self: *Transaction, page: *Page) void {
+        assert(page.bytes.len == self.store.page_size);
+        assert(page.pins == 0);
+        self.store.gpa.free(page.bytes);
+        page.bytes = &.{};
+        assert(self.resident >= 1);
+        self.resident -= 1;
+    }
+
+    /// Puts changed pages into the log when there are too many in memory.
+    fn make_room(self: *Transaction, io: Io) Error!void {
+        if (self.resident < self.store.options.transaction_pages_max) return;
+        if (self.store.disk == null) return; // There is no other place.
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        const resident_before = self.resident;
+        try self.log_pages(io, .not_held);
+        var it = self.pages.valueIterator();
+        while (it.next()) |page| {
+            if (page.bytes.len == 0 or page.pins > 0) continue;
+            assert(!page.dirty);
+            self.drop_bytes(page);
+        }
+        self.store.stats.pages_spilled += resident_before - self.resident;
+        assert(self.resident <= resident_before);
+    }
+
+    const Which = enum { all, not_held };
+
+    /// Puts the changed pages into the log that are not there as they are now.
+    fn log_pages(self: *Transaction, io: Io, which: Which) Error!void {
+        const gpa = self.store.gpa;
+        const disk = &self.store.disk.?;
+        var images: std.ArrayList(Image) = .empty;
+        defer images.deinit(gpa);
+
+        var it = self.pages.iterator();
+        while (it.next()) |entry| {
+            const page = entry.value_ptr;
+            if (!page.dirty) continue;
+            if (which == .not_held and page.pins > 0) continue;
+            assert(page.bytes.len == self.store.page_size);
+            try images.append(gpa, .{ .id = entry.key_ptr.*, .bytes = page.bytes });
+        }
+        if (images.items.len == 0) return;
+        std.mem.sort(Image, images.items, {}, id_less);
+        if (disk.failed) return error.Failed;
+        try disk.start_log(io, gpa);
+        var rest: []const Image = images.items;
+        while (rest.len > 0) {
+            const appended = try disk.append_images(io, gpa, rest);
+            assert(appended.count >= 1);
+            if (self.first_lsn == 0) self.first_lsn = appended.lsn;
+            for (rest[0..appended.count], 0..) |image, position| {
+                const page = self.pages.getPtr(image.id).?;
+                const size = self.store.page_size;
+                page.at = disk_mod.image_at(appended.lsn, size, @intCast(position));
+                page.dirty = false;
+            }
+            rest = rest[appended.count..];
+        }
+    }
+
+    /// Makes the changes durable and visible, all or none, and ends the transaction. Nothing may be
+    /// held. On error nobody sees them and the transaction still has to be rolled back. After any
+    /// error but `NoSpaceLeft` and `OutOfMemory` a crash before the next `begin_write` that
+    /// succeeds may still bring them back, because the disk did not say what it has.
+    pub fn commit(self: *Transaction, io: Io) Error!void {
+        if (self.state != .open) return error.Failed;
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        errdefer self.state = .failed;
+        try self.write_meta(io);
+        if (self.pages.count() == 0) return self.finish(io);
+        const store = self.store;
+        if (store.disk != null) try self.log_pages(io, .all);
+        try self.reserve(io); // From the commit frame on nothing may fail for lack of memory.
+        const lsn = if (store.disk) |*disk|
+            try disk.append_commit(io, store.gpa, self.first_lsn)
+        else
+            store.committed + 1;
+        self.publish(io, lsn);
+        store.stats.commits += 1;
+        if (store.disk != null) write_back.after_commit(store, io);
+        self.finish(io);
+    }
+
+    /// Room for the changed pages, in the shards they belong to.
+    fn reserve(self: *Transaction, io: Io) Error!void {
+        const store = self.store;
+        assert(self.pages.count() >= 1);
+        assert(store.shards.len <= store_mod.shards_max);
+        var counts: [store_mod.shards_max]u32 = @splat(0);
+        var it = self.pages.keyIterator();
+        while (it.next()) |id| counts[store.shard_of(id.*) - store.shards.ptr] += 1;
+        for (store.shards, counts[0..store.shards.len]) |*shard, count| {
+            shard.lock(io);
+            defer shard.unlock(io);
+
+            try shard.versions.reserve(store.gpa, count);
+            try shard.frames.reserve(store.gpa, count);
+        }
+    }
+
+    /// Everybody who begins to read from now on sees the changes.
+    fn publish(self: *Transaction, io: Io, lsn: Lsn) void {
+        const store = self.store;
+        assert(lsn > store.committed);
+        var it = self.pages.iterator();
+        while (it.next()) |entry| self.publish_page(io, lsn, entry.key_ptr.*, entry.value_ptr);
+        assert(self.resident == 0);
+        {
+            store.mutex.lockUncancelable(io);
+            defer store.mutex.unlock(io);
+
+            store.committed = lsn; // Until here nobody has looked for the new versions.
+        }
+        var ids = self.pages.keyIterator();
+        while (ids.next()) |id| {
+            const shard = store.shard_of(id.*);
+            shard.lock(io);
+            defer shard.unlock(io);
+
+            write_back.drop_unseen(store, io, shard, id.*);
+        }
+    }
+
+    fn publish_page(self: *Transaction, io: Io, lsn: Lsn, id: u32, page: *Page) void {
+        const store = self.store;
+        assert(page.pins == 0);
+        assert(page.at != 0 or store.disk == null); // On a disk every version is in the log.
+        const shard = store.shard_of(id);
+        shard.lock(io);
+        defer shard.unlock(io);
+
+        shard.versions.add(id, lsn, page.at);
+        if (page.bytes.len == 0) return;
+        shard.frames.adopt(store.gpa, .{ .id = id, .lsn = lsn }, page.bytes);
+        page.bytes = &.{};
+        assert(self.resident >= 1);
+        self.resident -= 1;
+    }
+
+    /// The meta page changes with the ids that were allocated or freed.
+    fn write_meta(self: *Transaction, io: Io) Error!void {
+        const id = @backingInt(meta_page.id);
+        assert(self.pages.get(id) == null);
+        const view = try self.store.read(io, id, self.base);
+        const before = Meta.decode(view.bytes);
+        self.store.release(io, view);
+        if (std.meta.eql(try before, self.meta)) return;
+        const edit = try self.blank(io, id);
+        defer self.release_edit(edit);
+
+        self.meta.encode(edit.bytes);
+        header.poke_type(edit.bytes, .store_meta);
+    }
+
+    /// Takes all changes back and ends the transaction. Nothing may be held. Cannot fail: what is
+    /// in the log already counts for nothing.
+    pub fn rollback(self: *Transaction, io: Io) void {
+        assert(self.state != .done);
+        var it = self.pages.valueIterator();
+        while (it.next()) |page| {
+            if (page.bytes.len > 0) self.drop_bytes(page);
+        }
+        assert(self.resident == 0);
+        self.finish(io);
+    }
+
+    fn finish(self: *Transaction, io: Io) void {
+        assert(self.resident == 0);
+        const store = self.store;
+        assert(store.writing);
+        self.points.deinit(store.gpa);
+        self.pages.deinit(store.gpa);
+        self.state = .done;
+        store.end_turn(io);
+    }
+
+    /// Remembers the state as it is now and returns the number of the savepoint, one more than the
+    /// last one that is still there; the first is 1.
+    pub fn savepoint_begin(self: *Transaction) Error!u32 {
+        assert(self.state == .open);
+        const level = try self.points.begin(self.store.gpa, self.meta);
+        assert(level >= 1);
+        return level;
+    }
+
+    /// Back to the state of savepoint `level`, which stays; later ones are gone. Nothing may be
+    /// held.
+    pub fn savepoint_rollback(self: *Transaction, io: Io, level: u32) Error!void {
+        assert(self.state == .open);
+        assert(level >= 1);
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        // Half-way back is no state that anybody wants to commit.
+        errdefer self.state = .failed;
+        try self.points.rollback(self, io, level);
+    }
+
+    /// Forgets savepoint `level` and later ones; the changes since stay.
+    pub fn savepoint_release(self: *Transaction, level: u32) void {
+        assert(self.state == .open);
+        assert(level >= 1);
+        self.points.release(self, level);
+    }
+};
+
+fn id_less(_: void, a: Image, b: Image) bool {
+    assert(a.id >= 1);
+    assert(b.id >= 1);
+    return a.id < b.id;
+}
+
+test {
+    _ = @import("transaction_test.zig"); // Contract tests live in their own files.
+}

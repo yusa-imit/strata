@@ -193,7 +193,7 @@ test "page_images: an image without STRA or with a type illegal at its id is inv
         try testing.expect(!valid(mutable));
     };
     const type_offset: usize = 4; // The page type byte follows the magic in the page header.
-    const illegal = [_]u8{ 0, 1, 3, 15, 19, 31, 64, 127 };
+    const illegal = [_]u8{ 0, 1, 4, 15, 19, 31, 64, 127 };
     for (illegal) |illegal_type| for (0..3) |index| {
         const mutable = try testing.allocator.dupe(u8, payload);
         defer testing.allocator.free(mutable);

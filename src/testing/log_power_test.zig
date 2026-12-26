@@ -72,6 +72,8 @@ const Stats = struct {
     /// Snapshots that a checkpoint has made the start of the log, and those after a failed sync.
     snapshots: u32 = 0,
     repairs: u32 = 0,
+    /// Failed syncs after which the process ended.
+    given_up: u32 = 0,
     /// Images without the first segment.
     reclaimed: u32 = 0,
     /// Images that did not open, because the cut fell into a repair.
@@ -192,7 +194,6 @@ const Run = struct {
             const span = if (random.boolean()) changes_open else ops_max * changes_per_op;
             run.disk.cut_after = run.disk.calls + random.uintLessThan(u32, span);
             try run.live(dir);
-            if (run.in_doubt) break; // One fault more than a log can make up for.
         }
         run.stats.kills += kills;
         for (0..images_per_round) |_| {
@@ -207,7 +208,10 @@ const Run = struct {
         const kept = for (0..64) |_| {
             if (try run.check_image(name, random.int(u64))) |found| break found;
             try run.tmp.dir.deleteTree(io, name);
-        } else (try run.check_image(name, null)).?; // Everything got through.
+        } else empty: { // A failed sync left a hole in it for good, so its owner begins again.
+            assert(run.in_doubt);
+            break :empty 0;
+        };
         run.records.shrinkRetainingCapacity(kept);
         run.acknowledged = kept; // The model of the disk takes what it starts with as durable.
         run.in_doubt = false;
@@ -224,11 +228,13 @@ const Run = struct {
         Writer.init(&w, over, gpa, dir, options(.fsync)) catch |err| return run.excuse(err);
         defer w.deinit(over, gpa);
 
-        run.acknowledged = run.records.items.len; // `init` has synced what it found.
+        run.acknowledged = run.records.items.len; // `init` has made durable what it found,
+        run.in_doubt = false; // also after a sync that has failed.
         var segments: Reclaim = .init(&w);
         for (0..ops_max) |_| {
             run.op(&w, &segments, over) catch |err| return run.excuse(err);
             run.stats.segments = @max(run.stats.segments, w.live_count);
+            if (run.in_doubt) break;
         }
         run.disk.cut_after = run.disk.calls; // Killed between two ops.
     }
@@ -261,6 +267,10 @@ const Run = struct {
         result catch |err| {
             if (run.disk.is_off()) return err;
             run.in_doubt = true;
+            if (random.boolean()) { // The process ends instead, and the next one has to do.
+                run.stats.given_up += 1;
+                return;
+            }
             try run.rewrite(w, segments, over);
             run.stats.repairs += 1;
         };
@@ -358,12 +368,11 @@ const Run = struct {
     }
 
     /// Writes one outcome of the cut into directory `name`, opens it and checks what is there.
-    /// Without a seed nothing is lost.
     /// Returns the number of records, or null if the log does not open and need not.
-    fn check_image(run: *Run, name: []const u8, seed: ?u64) !?usize {
+    fn check_image(run: *Run, name: []const u8, seed: u64) !?usize {
         assert(name.len >= 1);
         assert(run.disk.cut_after != null);
-        var prng = std.Random.DefaultPrng.init(seed orelse 0);
+        var prng = std.Random.DefaultPrng.init(seed);
         var dir = try run.log_dir(name);
         defer dir.close(io);
 
@@ -372,10 +381,10 @@ const Run = struct {
 
         const chance: power_cut.Chance = .{
             .source = prng.random(),
-            .stale = (seed orelse 0) & 1 == 0,
+            .stale = seed & 1 == 0,
             .only = null,
         };
-        try run.disk.survive(io, out, if (seed == null) .nothing else .{ .random = chance });
+        try run.disk.survive(io, out, .{ .random = chance });
         run.stats.holes += @intFromBool(try has_hole(dir));
         run.replay(io, dir) catch |err| switch (err) {
             error.Corrupted, error.ChecksumMismatch => {
@@ -539,7 +548,8 @@ test "log power: a cut takes no committed record, and the log always opens" {
     try testing.expect(stats.segments >= 3);
     try testing.expect(stats.overlapped >= seeds);
     try testing.expect(stats.snapshots >= seeds);
-    try testing.expect(stats.repairs >= seeds / 2);
+    try testing.expect(stats.repairs >= seeds / 4);
+    try testing.expect(stats.given_up >= seeds / 4);
     try testing.expect(stats.reclaimed >= stats.images / 4);
     try testing.expect(stats.refused <= stats.images / 2);
     try testing.expect(stats.unfinished >= stats.images / 20);

@@ -378,7 +378,8 @@ test "page header: every page_type byte is classified per ADR section 1 at id 5"
         page[4] = @intCast(type_value);
         try restamp(gpa, &page, id_of(5));
         const btree_type = type_value >= 16 and type_value <= 18; // ADR-0004 section 1.
-        const accepted = type_value == 2 or btree_type or type_value >= 128;
+        const store_type = type_value == 3; // ADR-0006 section 2.
+        const accepted = type_value == 2 or store_type or btree_type or type_value >= 128;
         if (accepted) {
             const header = try decode(&page, id_of(5));
             const returned: u8 = @backingInt(header.page_type);
@@ -389,7 +390,7 @@ test "page header: every page_type byte is classified per ADR section 1 at id 5"
         }
     }
     var stale = base;
-    stale[4] = 3; // Unchecked type byte with a stale checksum is a mismatch, not corrupted.
+    stale[4] = 4; // Unchecked type byte with a stale checksum is a mismatch, not corrupted.
     try std.testing.expectError(error.ChecksumMismatch, decode(&stale, id_of(5)));
 }
 
@@ -656,7 +657,7 @@ test "page header: file header reserved word and non-zero tail are corrupted" {
     for ([_]u32{ 1, 0x100, 0x0001_0000, 0x8000_0000 }) |value| {
         try expect_patch_corrupted(gpa, base, 36, value);
     }
-    for ([_]usize{ 48, 49, 100, 511, 512, 1020 }) |offset| {
+    for ([_]usize{ 56, 57, 100, 511, 512, 1020 }) |offset| {
         const page = try gpa.dupe(u8, base);
         defer gpa.free(page);
         try patch_restamp(gpa, page, .file_header, offset, &.{0x01});

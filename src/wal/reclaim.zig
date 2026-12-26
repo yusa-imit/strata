@@ -79,7 +79,7 @@ pub const Reclaim = struct {
     /// after an error; it syncs a directory left unsynced.
     pub fn below(self: *Reclaim, io: Io, start_lsn: Lsn) Error!u32 {
         assert(start_lsn >= frame.lsn_first);
-        assert(start_lsn < self.log.next_lsn);
+        assert(start_lsn <= self.log.next_lsn);
         const log = self.log;
         var deleted: u32 = 0;
         for (0..log.live_count) |_| { // Each pass deletes one of at most `live_count - 1`.

@@ -21,10 +21,15 @@
 //! and every later one fail with an I/O error and have no effect, on the files or in the model.
 //! So a caller can stop a run at every single change in turn.
 //!
-//! Not modeled: directories created or removed, renames, a create that truncates a file already
-//! there, two handles writing one file under two names, and `fdatasync` through `file.platform`,
-//! which does not go through `Io` (use the `.fsync` policy). Files are known by inode, so a file
-//! may be closed and opened again freely.
+//! A sync that fails (`sync_failed`) has lost every change of that file since its last one: later
+//! reads still show them, but no later sync makes them durable, which is how Linux does it.
+//!
+//! Directories that are created or deleted in an adopted one are names like those of files; one
+//! whose name is gone after the cut takes everything in it along.
+//!
+//! Not modeled: renames, a create that truncates a file already there, two handles writing one file
+//! under two names, and `fdatasync` through `file.platform`, which does not go through `Io` (use
+//! the `.fsync` policy). Files are known by inode, so a file may be closed and opened again freely.
 //!
 //! Allocation: a test double, so it allocates as it goes, from the `gpa` given to `init`. An
 //! allocation failure latches `out_of_memory`, which `survive` reports. Not thread-safe.
@@ -95,12 +100,21 @@ const Text = struct {
     }
 };
 
-const Directory = struct { inode: Io.File.INode, path: Text };
+const Directory = struct {
+    inode: Io.File.INode,
+    path: Text,
+    /// Null for an adopted one, which always survives.
+    parent: ?u32 = null,
+    /// It has not been deleted, so its inode is still its own.
+    live: bool = true,
+};
 
 /// One name in one directory. `touched` means it changed since the directory's last sync.
 const Name = struct {
     directory: u32,
+    /// Index of the file in `nodes`, or, if `is_directory`, in `directories`.
     node: u32,
+    is_directory: bool = false,
     text: Text,
     on_disk: bool,
     live: bool,
@@ -211,6 +225,36 @@ pub const Disk = struct {
         });
     }
 
+    /// `adopt` of `dir` and of the directories in it, which hold only files.
+    pub fn adopt_tree(self: *Disk, io: Io, dir: Io.Dir, path: []const u8) AdoptError!void {
+        const parent: u32 = @intCast(self.directories.items.len);
+        try self.adopt(io, dir, path);
+        var it = dir.iterate();
+        for (0..adopt_entries_max) |_| {
+            const entry = (it.next(io) catch return error.InputOutput) orelse break;
+            if (entry.kind != .directory) continue;
+            var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch {
+                return error.InputOutput;
+            };
+            defer sub.close(io);
+
+            const child: u32 = @intCast(self.directories.items.len);
+            const sub_path = join(path, entry.name);
+            try self.adopt(io, sub, sub_path.slice());
+            self.directories.items[child].parent = parent;
+            try self.names.append(self.gpa, .{
+                .directory = parent,
+                .node = child,
+                .is_directory = true,
+                .text = .from(entry.name),
+                .on_disk = true,
+                .live = true,
+                .touched = false,
+            });
+        } else return error.InputOutput; // Not a directory this model is meant for.
+        assert(self.directories.items.len > parent);
+    }
+
     /// Counts one change that is about to happen; false when the power is already off, and then
     /// it must not happen.
     pub fn admit(self: *Disk) bool {
@@ -255,9 +299,7 @@ pub const Disk = struct {
     /// A sync of the file or directory `inode` returned.
     pub fn synced(self: *Disk, inode: Io.File.INode) void {
         assert(!self.is_off());
-        for (self.directories.items, 0..) |directory, index| {
-            if (directory.inode == inode) return self.synced_directory(@intCast(index));
-        }
+        if (self.find_directory(inode)) |index| return self.synced_directory(index);
         const node = self.find_node(inode) orelse return;
         for (node.changes.items) |change| apply(self.gpa, node, change) catch self.starve();
         clear_changes(self.gpa, node);
@@ -281,6 +323,40 @@ pub const Disk = struct {
         self.names.shrinkRetainingCapacity(kept);
     }
 
+    /// A sync of the file or directory `inode` failed: what a file had not synced is lost for good.
+    pub fn sync_failed(self: *Disk, inode: Io.File.INode) void {
+        assert(self.nodes.items.len <= std.math.maxInt(u32));
+        if (self.find_directory(inode) != null) return; // Its names stay as uncertain as before.
+        const node = self.find_node(inode) orelse return;
+        clear_changes(self.gpa, node);
+        assert(node.changes.items.len == 0);
+    }
+
+    /// The directory `name` was created in directory `dir`.
+    pub fn created_dir(
+        self: *Disk,
+        dir: Io.File.INode,
+        name: []const u8,
+        inode: Io.File.INode,
+    ) void {
+        assert(name.len >= 1);
+        const parent = self.find_directory(dir) orelse return;
+        assert(self.find_name(parent, name) == null);
+        const index: u32 = @intCast(self.directories.items.len);
+        const path = join(self.directories.items[parent].path.slice(), name);
+        const fresh: Directory = .{ .inode = inode, .path = path, .parent = parent };
+        self.directories.append(self.gpa, fresh) catch return self.starve();
+        self.names.append(self.gpa, .{
+            .directory = parent,
+            .node = index,
+            .is_directory = true,
+            .text = .from(name),
+            .on_disk = false,
+            .live = true,
+            .touched = true,
+        }) catch self.starve();
+    }
+
     /// `name` was created in directory `dir` (or opened, when it is there already).
     pub fn created(self: *Disk, dir: Io.File.INode, name: []const u8, inode: Io.File.INode) void {
         assert(name.len >= 1);
@@ -300,14 +376,16 @@ pub const Disk = struct {
         }) catch self.starve();
     }
 
-    /// `name` was deleted from directory `dir`.
+    /// `name`, a file or an empty directory, was deleted from directory `dir`.
     pub fn deleted(self: *Disk, dir: Io.File.INode, name: []const u8) void {
         assert(name.len >= 1);
         assert(name.len <= name_len_max);
         const directory = self.find_directory(dir) orelse return;
         const index = self.find_name(directory, name) orelse return;
-        self.names.items[index].live = false;
-        self.names.items[index].touched = true;
+        const entry = &self.names.items[index];
+        entry.live = false;
+        entry.touched = true;
+        if (entry.is_directory) self.directories.items[entry.node].live = false;
     }
 
     /// Writes one outcome of a cut at this point under `out`, one subdirectory per adopted
@@ -316,16 +394,18 @@ pub const Disk = struct {
         assert(self.directories.items.len >= 1);
         assert(self.names.items.len <= std.math.maxInt(u32));
         if (self.out_of_memory) return error.OutOfMemory;
-        for (self.directories.items) |*directory| {
+        const kept = try self.gpa.alloc(bool, self.directories.items.len);
+        defer self.gpa.free(kept);
+
+        self.choose_directories(kept, loss);
+        for (self.directories.items, kept) |*directory, is_kept| {
+            if (!is_kept) continue;
             out.createDirPath(io, directory.path.slice()) catch return error.InputOutput;
         }
         for (self.names.items) |*name| {
+            if (name.is_directory or !kept[name.directory]) continue;
             const path = self.directories.items[name.directory].path.slice();
-            const at_risk = switch (loss) {
-                .everything, .nothing => true,
-                .random => |chance| if (chance.only) |only| std.mem.eql(u8, only, path) else true,
-            };
-            const faced: Loss = if (at_risk) loss else .nothing;
+            const faced = loss_at(loss, path);
             if (!name_survives(name, faced)) continue;
             const node = &self.nodes.items[name.node];
             const bytes = try image(self.gpa, node, faced);
@@ -338,6 +418,28 @@ pub const Disk = struct {
             dir.writeFile(io, .{ .sub_path = name.text.slice(), .data = data }) catch {
                 return error.InputOutput;
             };
+        }
+    }
+
+    /// Which directories are there after the cut. Of two with the same path the newer one is, which
+    /// was created after the older had been deleted.
+    fn choose_directories(self: *const Disk, kept: []bool, loss: Loss) void {
+        assert(kept.len == self.directories.items.len);
+        @memset(kept, true);
+        for (self.directories.items, kept, 0..) |*directory, *is_kept, index| {
+            const parent = directory.parent orelse continue;
+            assert(parent < index);
+            const faced = loss_at(loss, self.directories.items[parent].path.slice());
+            is_kept.* = kept[parent] and for (self.names.items) |*name| {
+                if (!name.is_directory or name.node != index) continue;
+                break name_survives(name, faced);
+            } else false; // Deleted, and the deletion synced.
+            if (!is_kept.*) continue;
+            for (self.directories.items[0..index], kept[0..index]) |*older, *older_kept| {
+                if (std.mem.eql(u8, older.path.slice(), directory.path.slice())) {
+                    older_kept.* = false;
+                }
+            }
         }
     }
 
@@ -356,7 +458,7 @@ pub const Disk = struct {
     fn find_directory(self: *const Disk, inode: Io.File.INode) ?u32 {
         assert(self.directories.items.len <= std.math.maxInt(u32));
         for (self.directories.items, 0..) |directory, index| {
-            if (directory.inode != inode) continue;
+            if (directory.inode != inode or !directory.live) continue;
             assert(directory.path.len >= 1);
             return @intCast(index);
         }
@@ -423,6 +525,27 @@ fn length_after(length: u64, change: Change) u64 {
     };
     assert(after <= file_bytes_max);
     return after;
+}
+
+fn join(path: []const u8, name: []const u8) Text {
+    assert(path.len >= 1);
+    var buffer: [name_len_max]u8 = undefined;
+    const joined = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ path, name }) catch {
+        @panic("a path is longer than the disk model takes");
+    };
+    assert(joined.len > name.len);
+    return .from(joined);
+}
+
+/// What the changes in the directory `path` face.
+fn loss_at(loss: Loss, path: []const u8) Loss {
+    assert(path.len >= 1);
+    const only = switch (loss) {
+        .everything, .nothing => return loss,
+        .random => |chance| chance.only orelse return loss,
+    };
+    assert(only.len >= 1);
+    return if (std.mem.eql(u8, only, path)) loss else .nothing;
 }
 
 fn name_survives(name: *const Name, loss: Loss) bool {
