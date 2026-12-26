@@ -26,6 +26,7 @@ still stubs (a doc comment and an `Error` set). 안정 릴리즈 전까지 API�
 | `strata.cache` | Buffer pool (CLOCK), pin/unpin guards, dirty tracking, stats. | Landed |
 | `strata.wal` | Segmented write-ahead log: frames, group-commit writer, reader, checkpoint, recovery. | Landed |
 | `strata.btree` | Page-based B+Tree: slotted nodes, split/merge, overflow pages, range cursors, WAL-logged insert/delete. | Landed (bulk load planned) |
+| `strata.store` | Pages that change in transactions, for consumers with data structures of their own: snapshot reads that never wait, one writer, savepoints, one sync per commit, one file. | In main, not released |
 | `strata.lsm` | LSM tree: skiplist memtable, SSTable (blocks, index, bloom), compaction, manifest. | Planned |
 | `strata.kv` | Embedded KV engine: Db open/get/put/delete/scan, WriteBatch, Snapshot, engine selection. | Planned |
 | `strata.snapshot` | Streaming snapshot writer/reader with versioned chunked format. | Planned |

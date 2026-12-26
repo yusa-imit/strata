@@ -127,6 +127,14 @@ pub fn trunk_entry(page: []const u8, slot_index: u32) Id {
     return @fromBackingInt(raw);
 }
 
+/// True when no more id fits into the trunk `page`, so that `free` would begin a new one. Reads
+/// the count without verifying the page.
+pub fn is_full(page: []const u8) bool {
+    assert(page.len <= header.page_size_max);
+    assert(page.len > offset_ids);
+    return get(page, offset_count) >= capacity_of(page);
+}
+
 /// Appends `freed` as slot `slot_index` to a trunk image being built from `format_trunk`. The
 /// checksum is stale until the caller seals the page with `header.encode`. Preconditions: the
 /// image has exactly `slot_index` slots, fewer than its capacity, and does not name `freed`.

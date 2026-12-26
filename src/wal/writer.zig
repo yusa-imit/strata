@@ -37,8 +37,9 @@
 //! the log; the next `append` writes over it, and until then it reads as a torn tail. So a
 //! caller whose disk was full goes on when there is room again.
 //! Opening: `init` reads the whole log through `Reader` (no `from_lsn` until recovery, item 7)
-//! to learn the last LSN. A torn tail is `error.RecoveryRequired`: truncating it is recovery's
-//! job, so the writer never repairs data. The one thing it rewrites is a newest segment that
+//! to learn the last LSN, and writes the end of it once more that the disk may not have
+//! (`tail.zig`). A torn tail is `error.RecoveryRequired`: truncating it is recovery's job, so the
+//! writer never repairs data. The one thing it replaces is a newest segment that
 //! `Reader` calls `Unwritten` (empty or all zero, section 8): the crash happened while it was
 //! being created and no frame was ever written to it, so it is deleted and created again with
 //! the first LSN the log ends at; a newest segment with a partial non-zero header is
@@ -79,6 +80,7 @@ const frame = @import("frame.zig");
 const group_commit = @import("group_commit.zig");
 const reader = @import("reader.zig");
 const segment = @import("segment.zig");
+const tail_mod = @import("tail.zig");
 
 pub const Lsn = frame.Lsn;
 /// Where the next frame goes: segment index, byte offset in it, and its LSN.
@@ -94,6 +96,9 @@ pub const Options = struct {
     /// A segment that already holds a frame takes no frame that would end past this size.
     /// In `(segment_header_size, segment_bytes_limit - frame_bytes_max]`.
     segment_bytes_max: u64,
+    /// LSN of the first frame of a log that `init` finds empty. Not `lsn_first` only for a log that
+    /// goes on where an earlier one of the same pages ended (ADR-0006 section 3).
+    start_lsn: Lsn = frame.lsn_first,
     /// How long the first committer of a batch waits for more committers before it syncs.
     /// Zero syncs at once.
     group_commit_window: Io.Duration = .zero,
@@ -115,20 +120,6 @@ pub const SyncError = error{Failed} || file.SyncError;
 pub const CommitError = group_commit.Error;
 pub const Stats = group_commit.Stats;
 
-/// Frames are at least a header, so a log of `segments_max` full segments holds at most this
-/// many: the bound of the tail scan in `init`.
-const frames_per_segment_max: u64 = segment.segment_bytes_limit / frame.frame_header_size + 1;
-
-const Tail = struct {
-    position: Position,
-    last_lsn: Lsn,
-    file_count: u32,
-    live_count: u32,
-    newest_index: u32,
-    /// Index of the newest segment with a readable header, or 0.
-    live_index: u32,
-};
-
 const Opened = struct { current: segment.Segment, offset: u64, live_count: u32 };
 
 fn options_check(options: Options) void {
@@ -137,6 +128,8 @@ fn options_check(options: Options) void {
     assert(options.segment_bytes_max <= segment.segment_bytes_limit - frame.frame_bytes_max);
     assert(options.group_commit_bytes_max >= frame.frame_bytes_max);
     assert(options.group_commit_window.nanoseconds >= 0);
+    assert(options.start_lsn >= frame.lsn_first);
+    assert(options.start_lsn < frame.lsn_limit);
 }
 
 fn segment_options(options: Options) segment.Options {
@@ -145,38 +138,6 @@ fn segment_options(options: Options) segment.Options {
         .segments_max = options.segments_max,
         .sync_policy = options.sync_policy,
         .tail_rule = options.tail_rule,
-    };
-}
-
-/// Reads the log to its end: the cursor position, the last frame's LSN and the segment counts.
-/// `RecoveryRequired` when the reader finds a torn tail. The reader is closed again before this
-/// returns, so its locks are released.
-fn find_tail(io: Io, gpa: Allocator, dir: Io.Dir, options: segment.Options) InitError!Tail {
-    assert(options.segments_max >= 1);
-    var rd: reader.Reader = undefined;
-    try reader.Reader.open(&rd, io, gpa, dir, options);
-    defer rd.deinit(io, gpa);
-
-    const frames_max = @as(u64, options.segments_max) * frames_per_segment_max;
-    var last_lsn: Lsn = 0;
-    for (0..frames_max) |_| {
-        const found = rd.next(io) catch |err| switch (err) {
-            error.TornWrite => return error.RecoveryRequired,
-            else => |other| return other,
-        };
-        const got = found orelse break;
-        last_lsn = got.lsn;
-    } else return error.Corrupted; // Unreachable for a sane log: the bound exceeds its frames.
-    const newest = if (rd.file_count == 0) 0 else rd.entries[rd.file_count - 1].index;
-    const live = if (rd.live_count == 0) 0 else rd.entries[rd.live_count - 1].index;
-    assert(rd.live_count <= rd.file_count);
-    return .{
-        .position = rd.position(),
-        .last_lsn = last_lsn,
-        .file_count = rd.file_count,
-        .live_count = rd.live_count,
-        .newest_index = newest,
-        .live_index = live,
     };
 }
 
@@ -220,11 +181,11 @@ fn discard_unwritten(io: Io, dir: Io.Dir, index: u32, options: segment.Options) 
 
 /// The newest segment, ready to append to: opened where the reader stopped, or (re)created when
 /// the log is empty or its newest segment was `Unwritten`.
-fn open_tail(io: Io, dir: Io.Dir, tail: Tail, options: Options) InitError!Opened {
+fn open_tail(io: Io, dir: Io.Dir, tail: tail_mod.Tail, options: Options) InitError!Opened {
     assert(tail.live_count <= tail.file_count);
     const seg_options = segment_options(options);
     if (tail.file_count == 0) { // An empty directory: segment 1 at the first LSN.
-        const created = try create_segment(io, dir, 1, frame.lsn_first, options);
+        const created = try create_segment(io, dir, 1, options.start_lsn, options);
         return .{ .current = created, .offset = segment.segment_header_size, .live_count = 1 };
     }
     if (tail.live_count < tail.file_count) { // The newest segment was being created.
@@ -233,7 +194,7 @@ fn open_tail(io: Io, dir: Io.Dir, tail: Tail, options: Options) InitError!Opened
         // One without a frame, which only a repair leaves behind, is as good as a new one, and
         // no two segments may start at the same LSN.
         if (tail.live_count == 0 or tail.position.offset > offset) {
-            const first_lsn = if (tail.live_count == 0) frame.lsn_first else tail.position.lsn;
+            const first_lsn = if (tail.live_count == 0) options.start_lsn else tail.position.lsn;
             const created = try create_segment(io, dir, tail.newest_index, first_lsn, options);
             return .{ .current = created, .offset = offset, .live_count = tail.file_count };
         }
@@ -305,19 +266,15 @@ pub const Writer = struct {
         const buf = try gpa.alloc(u8, frame.frame_bytes_max);
         errdefer gpa.free(buf);
 
-        const tail = try find_tail(io, gpa, dir, segment_options(options));
+        const tail = try tail_mod.find(io, gpa, dir, segment_options(options));
+        if (tail.is_torn) return error.RecoveryRequired;
+        // Frames read back may never have reached the disk: the last process may have been killed
+        // between the write and the sync, or its sync may have failed. Before a new segment is
+        // made, because that says of the one before that it is durable.
+        try tail_mod.make_durable(io, dir, tail, buf, segment_options(options));
         const opened = try open_tail(io, dir, tail, options);
         errdefer opened.current.close(io);
 
-        // Frames read back may never have reached the disk (a crash after the write, before the
-        // sync): durable means a sync returned after the write (section 9), so make it true. A
-        // segment without frames needs it too, for its header: a process killed right after it
-        // had written that leaves one that a power cut would still take, from under later frames.
-        const found = opened.current.index <= tail.live_index;
-        if (found and options.sync_policy != .none) {
-            try opened.current.sync(io);
-            try platform.sync_dir(io, dir); // The same for its name.
-        }
         const frame_bytes = opened.offset - segment.segment_header_size;
         target.* = .{
             .dir = dir,

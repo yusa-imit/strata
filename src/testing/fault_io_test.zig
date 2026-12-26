@@ -71,8 +71,8 @@ test "fault_io: io() carries the FaultIo as userdata over its own failing-based 
     try testing.expect(wrapped.vtable.fileWritePositional != inner.vtable.fileWritePositional);
     try testing.expect(wrapped.vtable.fileReadPositional != inner.vtable.fileReadPositional);
     // Slots that are not forwarded stay the `Io.failing` ones, never the inner ones.
-    try testing.expect(wrapped.vtable.dirDeleteDir == std.Io.failing.vtable.dirDeleteDir);
-    try testing.expect(wrapped.vtable.dirDeleteDir != inner.vtable.dirDeleteDir);
+    try testing.expect(wrapped.vtable.dirSymLink == std.Io.failing.vtable.dirSymLink);
+    try testing.expect(wrapped.vtable.dirSymLink != inner.vtable.dirSymLink);
     try testing.expect(wrapped.vtable.dirCreateDir != std.Io.failing.vtable.dirCreateDir);
     try testing.expect(wrapped.vtable.fileSync != std.Io.failing.vtable.fileSync);
     fio.check_invariants();
@@ -97,10 +97,10 @@ test "fault_io: a slot that is not forwarded fails safely instead of reading Fau
     FaultIo.init(&fio, testing.io, none_plan);
     const io = fio.io();
 
-    try tmp.dir.createDir(testing.io, "victim", .default_dir); // Through the inner `Io`.
-    try testing.expectError(error.FileNotFound, tmp.dir.deleteDir(io, "victim")); // Failing.
-    try tmp.dir.deleteDir(testing.io, "victim"); // It was still there.
-    try testing.expectError(error.FileNotFound, tmp.dir.openFile(testing.io, "nope", .{}));
+    const linked = tmp.dir.symLink(io, "victim", "link", .{}); // Failing, not the inner `Io`.
+    try testing.expectError(error.FileNotFound, linked);
+    const flags: std.Io.Dir.OpenFileOptions = .{ .follow_symlinks = false };
+    try testing.expectError(error.FileNotFound, tmp.dir.openFile(testing.io, "link", flags));
     try testing.expectEqual(@as(u32, 0), fio.write_calls);
     fio.check_invariants();
 }

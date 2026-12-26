@@ -8,6 +8,18 @@ All notable changes to this project are documented in this file. The format foll
 ## [Unreleased]
 
 ### Added
+- `store.Store`: pages that change in transactions, for consumers with data structures of their own,
+  such as an SQL database (ADR-0006). A `Snapshot` sees one commit from beginning to end and never
+  waits; one `Transaction` writes at a time, may be larger than memory, and leaves nothing behind
+  when it is rolled back, wholly or to a savepoint; a commit takes one sync. A closed store is one
+  file, and one whose log is missing says `LogMissing`. A failed sync is made up for by the next
+  `begin_write`. There is a store without a disk as well (`open_memory`).
+- File header field `log_start_lsn` at offset 48 (ADR-0002 section 5), 0 in every file but a store's,
+  and page type 3, `store_meta`. The format version stays 1, and `kv` files keep their bytes.
+- `wal.Writer.Options.start_lsn`, `PageManager.detach_log`, `sync_again` and `write_image`, and
+  `freelist.is_full`, which `store` is built on.
+- `testing.power_cut` models directories that are created and deleted, and a failed sync, which loses
+  for good what the file had not synced. `FaultIo` forwards what a store calls.
 - `kv.Db.free_list_state`: whether `open` found the free list sound, rebuilt it, or had to give it
   up because the tree is damaged as well (`page/freelist_repair.zig`, ADR-0002 section 7).
 - `TailRule.synced_frames` and the WAL frame `synced` (type 5): the rule for a log that is synced
@@ -93,6 +105,10 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 Power cuts that keep only part of the unsynced writes. The file formats are unchanged: a
 database of the build before opens in this one, and back.
+- A log that was reopened after a failed sync called frames durable that only the kernel had: a
+  later sync succeeds without writing them, and a power cut then took them away, or left a hole for
+  which the log was refused. `Writer.init` and `Recovery.sync_log` now write the undecided end of
+  the log once more before they sync it (ADR-0003 section 9, `wal/tail.zig`).
 - A `put` or batch in flight that reached the log only in part left a database that never opened
   again (`ChecksumMismatch`). It is now cut off as the unfinished group it is, and damage to an
   acknowledged group is still reported (KOZ-65).

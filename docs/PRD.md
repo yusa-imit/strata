@@ -34,6 +34,7 @@ strata는 silica의 스토리지 엔진에서 범용 부분을 **추출**해 독
 ```
 ┌──────────────────────────────────────────────────┐
 │ kv: Db · WriteBatch · Iterator · Snapshot         │
+│ store: Store · Transaction · Snapshot (pages)     │
 ├────────────────────────┬─────────────────────────┤
 │ btree: BPlusTree       │ lsm: MemTable · SSTable  │
 │   Cursor · Overflow    │   Compaction · Bloom     │
@@ -120,7 +121,7 @@ pub const Mmap = struct {
 ### 4.3 `page`
 - 페이지 헤더 (24B, [ADR-0002](adr/0002-page-format.md)): `magic(4) | page_type(1) | flags(1) | version(2) | checksum(4) | reserved(4) | lsn(8) | payload...`
 - 크기 512B–64KB (comptime 또는 open 시 결정), 기본 4KB
-- `PageManager`: allocate/free/read/write, 프리리스트 (트렁크 페이지 리스트만, 비트맵은 보류 — ADR-0002), 파일 헤더(magic `STRA`, page_size, page_count, freelist_head, wal_lsn)
+- `PageManager`: allocate/free/read/write, 프리리스트 (트렁크 페이지 리스트만, 비트맵은 보류 — ADR-0002), 파일 헤더(magic `STRA`, page_size, page_count, freelist_head, wal_lsn, log_start_lsn)
 - `io` 캐시 없음: `PageManager`는 `file.File`을 소유하고 블로킹 메서드
   (`read`/`write`/`allocate`/`free`/`sync`)마다 `io: Io`를 받아 그대로 아래로 넘긴다.
   헤더 인코딩/체크섬은 순수 함수라 `io`를 받지 않는다 (ADR-0001).
@@ -376,6 +377,44 @@ pub const Reader = struct {
 // Db 통합: 소스 쪽 io는 Db가 이미 갖고 있다.
 pub fn writeSnapshot(db: *Db, out: *Io.Writer, options: Options) WriteError!Trailer;         // on Db
 pub fn restore(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, in: *Io.Reader, options: Options) RestoreError!void;
+```
+
+### 4.10 `store`
+
+자기만의 자료구조(여러 모양의 B+Tree, GIN, GiST, 오버플로 체인)를 가진 소비자를 위한 층이다. 소비자는
+페이지를 id로 읽고 트랜잭션 안에서 바꾸며, 로그·버전·복구를 몰라도 된다. 형식과 순서는
+[ADR-0006](adr/0006-store.md)이 정한다. 첫 소비자는 silica다.
+
+- 읽는 쪽은 여럿이고 기다리지 않는다. 시작할 때의 커밋을 끝까지 본다.
+- 쓰는 트랜잭션은 한 번에 하나다. 차례를 기다리는 시간에는 한도를 둘 수 있다.
+- 롤백과 세이브포인트는 흔적을 남기지 않고, 트랜잭션은 메모리보다 커도 된다.
+- 커밋 하나에 싱크 한 번. 닫힌 데이터베이스는 파일 하나다.
+
+```zig
+pub const Store = struct {
+    pub fn open(target: *Store, io: Io, gpa: Allocator, dir: Io.Dir, name: []const u8, options: Options) Error!void;
+    pub fn open_memory(target: *Store, gpa: Allocator, options: Options) Error!void;
+    pub fn close(self: *Store, io: Io) void;
+    pub fn begin_read(self: *Store, io: Io) error{OutOfMemory}!Snapshot;
+    pub fn begin_write(self: *Store, target: *Transaction, io: Io, timeout: Io.Timeout) Error!void;
+    pub fn checkpoint(self: *Store, io: Io) Error!void;
+};
+pub const Snapshot = struct {
+    pub fn read(self: *const Snapshot, io: Io, id: u32) Error!View;   // release까지 바뀌지 않는다
+    pub fn release(self: *const Snapshot, io: Io, view: View) void;
+    pub fn end(self: *Snapshot, io: Io) void;
+};
+pub const Transaction = struct {
+    pub fn read(self: *Transaction, io: Io, id: u32) Error!View;
+    pub fn write(self: *Transaction, io: Io, id: u32) Error!Edit;     // 같은 페이지의 사본을 바꾼다
+    pub fn create(self: *Transaction, io: Io, page_type: u8) Error!Edit;
+    pub fn free(self: *Transaction, io: Io, id: u32) Error!void;
+    pub fn commit(self: *Transaction, io: Io) Error!void;
+    pub fn rollback(self: *Transaction, io: Io) void;
+    pub fn savepoint_begin(self: *Transaction) Error!u32;
+    pub fn savepoint_rollback(self: *Transaction, io: Io, level: u32) Error!void;
+    pub fn savepoint_release(self: *Transaction, level: u32) void;
+};
 ```
 
 ## 5. 성능 목표

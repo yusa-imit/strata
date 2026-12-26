@@ -1,0 +1,391 @@
+//! strata.store.Store: pages that change in transactions (ADR-0006). Any number of readers, each
+//! seeing one commit from beginning to end, and one writer at a time; neither waits for the other.
+//!
+//! A commit writes new versions of the pages it changed into the log and leaves the old ones alone,
+//! so a reader goes on with the versions of its own commit, and to roll back is to forget. What is
+//! in the log moves into the page file now and then (`write_back.zig`), as far as no reader needs
+//! older versions of those pages.
+//!
+//! The parts: `transaction.zig` is the writer, `savepoint.zig` its way back to a point in between;
+//! `disk.zig` has the page file, the log and the order of syncs; `shard.zig` with `versions.zig`
+//! and `frames.zig`, and `snapshots.zig`, are what is in memory; `open.zig` creates, opens and
+//! recovers. A store in memory has no disk; all else is the same.
+//!
+//! Thread-safety: every public call here may come from any thread. `mutex` guards `snapshots`,
+//! `committed` and the turn, each shard has a lock for its pages, and no call holds a lock while it
+//! reads or writes a file. `committed` changes only by the one who has the turn, who may therefore
+//! read it without the mutex. A `Snapshot` or `Transaction` belongs to one thread at a time.
+//! Cancelation: a request waits until a commit, a write-back, an open or a close is over; stopped
+//! half-way, each would look like a disk that has failed (ADR-0006 section 8).
+//! Allocation: page buffers and tables from `gpa`, which must be thread-safe.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const file = @import("../file/file.zig");
+const header = @import("../page/header.zig");
+const frame = @import("../wal/frame.zig");
+const segment = @import("../wal/segment.zig");
+const disk_mod = @import("disk.zig");
+const errors = @import("errors.zig");
+const meta_page = @import("meta.zig");
+const open_mod = @import("open.zig");
+const Shard = @import("shard.zig").Shard;
+const Snapshots = @import("snapshots.zig").Snapshots;
+const Transaction = @import("transaction.zig").Transaction;
+const write_back = @import("write_back.zig");
+
+pub const Lsn = frame.Lsn;
+pub const Error = errors.Error;
+
+/// Bytes at the start of every page that belong to strata; a caller must leave them alone.
+pub const page_header_size: u32 = header.header_size;
+/// The first id a caller gets.
+pub const page_id_first: u32 = meta_page.page_count_min;
+/// Types that a caller may give its pages.
+pub const page_type_min: u8 = 128;
+
+pub const Options = struct {
+    /// Of a new store; one that is there keeps its own, which `Store.page_size` tells.
+    page_size: u32,
+    /// Growth limit, at least 3.
+    page_count_max: u32,
+    /// Pages kept in memory for reading, more or less, for each shard has its share of them. More
+    /// while more are in use at a time.
+    cache_pages_max: u32,
+    /// Changed pages that a transaction keeps in memory; beyond, they wait in the log.
+    transaction_pages_max: u32,
+    sync_policy: file.SyncPolicy,
+    /// A commit that finds the log this long writes it back into the page file.
+    write_back_bytes: u64,
+    /// Size of the pieces the log is in.
+    log_segment_bytes_max: u64,
+    /// Create the page file if it is not there.
+    create: bool = true,
+    /// Where the log of a new store begins; 0 for a random place, which tells the logs of two
+    /// stores apart. For tests that must run the same way twice.
+    log_start_lsn: Lsn = 0,
+
+    pub fn check(self: Options) void {
+        assert(header.page_size_valid(self.page_size));
+        assert(self.page_count_max > meta_page.page_count_min);
+        assert(self.cache_pages_max >= 1);
+        assert(self.transaction_pages_max >= 1);
+        assert(self.write_back_bytes >= 1);
+        assert(self.log_segment_bytes_max > segment.segment_header_size);
+        assert(self.log_segment_bytes_max <= segment.segment_bytes_limit - frame.frame_bytes_max);
+        assert(self.log_start_lsn < frame.lsn_limit / 2);
+    }
+};
+
+/// What happened since `open`, for tests and for whoever watches a database.
+pub const Stats = struct {
+    commits: u64 = 0,
+    /// Pages that a transaction put into the log before its commit, for lack of room.
+    pages_spilled: u64 = 0,
+    write_backs: u64 = 0,
+    pages_written_back: u64 = 0,
+    /// Why the last write-back after a commit failed; null once one has worked again. The commit is
+    /// as durable as any, the log just stays longer.
+    write_back_error: ?Error = null,
+};
+
+/// Shards of a store, unless its cache is smaller than that.
+pub const shards_max: u32 = 16;
+
+/// No slot of the cache: the bytes are the transaction's own.
+pub const slot_none: u32 = std.math.maxInt(u32);
+
+/// A page held for reading. Its bytes stay as they are until it is released.
+pub const View = struct {
+    id: u32,
+    /// The whole page; the caller's part begins at `page_header_size`.
+    bytes: []const u8,
+    slot: u32,
+
+    /// The type the page was created with.
+    pub fn page_type(self: View) u8 {
+        assert(self.id >= 1);
+        assert(self.bytes.len >= header.page_size_min);
+        return @backingInt(header.peek(self.bytes).page_type);
+    }
+};
+
+/// One commit, seen for as long as the reader likes.
+pub const Snapshot = struct {
+    store: *Store,
+    lsn: Lsn,
+
+    /// Page `id` as it was at this commit, to be released. `Corrupted` for an id that no page of
+    /// this commit has; a caller only gets there by following a damaged link.
+    pub fn read(self: *const Snapshot, io: Io, id: u32) Error!View {
+        assert(self.lsn < frame.lsn_limit);
+        return self.store.read(io, id, self.lsn);
+    }
+
+    pub fn release(self: *const Snapshot, io: Io, view: View) void {
+        assert(view.slot != slot_none);
+        assert(view.bytes.len == self.store.page_size);
+        self.store.release(io, view);
+    }
+
+    /// Pages of the store at this commit, the two of strata included.
+    pub fn page_count(self: *const Snapshot, io: Io) Error!u32 {
+        const view = try self.read(io, @backingInt(meta_page.id));
+        defer self.release(io, view);
+
+        const meta = try meta_page.Meta.decode(view.bytes);
+        assert(meta.page_count >= meta_page.page_count_min);
+        assert(meta.free_count <= meta.page_count - meta_page.page_count_min);
+        return meta.page_count;
+    }
+
+    /// True while nothing has been committed since.
+    pub fn is_newest(self: *const Snapshot, io: Io) bool {
+        const store = self.store;
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+
+        assert(self.lsn <= store.committed);
+        return self.lsn == store.committed;
+    }
+
+    /// Every view must be released before.
+    pub fn end(self: *Snapshot, io: Io) void {
+        const store = self.store;
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+
+        assert(self.lsn <= store.committed);
+        store.snapshots.end(self.lsn);
+        self.* = undefined;
+    }
+};
+
+pub const Store = struct {
+    gpa: Allocator,
+    options: Options,
+    page_size: u32,
+    disk: ?disk_mod.Disk,
+    mutex: Io.Mutex,
+    /// The turn to write was handed on.
+    turn: Io.Condition,
+    /// Somebody writes, or is about to: see `handed`.
+    writing: bool,
+    /// Those who wait for the turn, and whether one of them has it without knowing yet. Handing it
+    /// on keeps a thread that commits in a loop from taking it again and again.
+    waiting: u32,
+    handed: bool,
+    /// The last commit.
+    committed: Lsn,
+    snapshots: Snapshots,
+    /// The pages, by their ids; as many as a power of two.
+    shards: []Shard,
+    /// One page of the one who has the turn.
+    scratch: []u8,
+    /// How long the log may get before a commit tries to write back.
+    write_back_at: u64,
+    stats: Stats,
+
+    /// Opens the store in the file `name` of `dir`, creating it if `options` says so, and brings it
+    /// to its last commit if it was not closed. `target` stays where it is, `dir` stays open, and
+    /// the file stays locked until `close`. `LogMissing` when commits are in a log that is not
+    /// there.
+    pub fn open(
+        target: *Store,
+        io: Io,
+        gpa: Allocator,
+        dir: Io.Dir,
+        name: []const u8,
+        options: Options,
+    ) Error!void {
+        options.check();
+        assert(name.len >= 1);
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        try open_mod.open(target, io, gpa, dir, name, options);
+        target.check_invariants();
+    }
+
+    /// An empty store that never touches a disk and is gone after `close`.
+    pub fn open_memory(target: *Store, gpa: Allocator, options: Options) Error!void {
+        options.check();
+        try open_mod.open_memory(target, gpa, options);
+        target.check_invariants();
+        assert(target.disk == null);
+    }
+
+    /// Writes everything back into the page file, which is then all there is, and frees the rest.
+    /// Nobody may be reading or writing. When the disk refuses, the log stays, and the next `open`
+    /// takes it from there: no commit is lost.
+    pub fn close(self: *Store, io: Io) void {
+        assert(!self.writing);
+        assert(self.snapshots.oldest() == null);
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        if (self.disk) |*disk| {
+            write_back.finish(self, io) catch {};
+            disk.close(io, self.gpa);
+        }
+        self.deinit_memory();
+    }
+
+    /// Frees what is in memory.
+    pub fn deinit_memory(self: *Store) void {
+        assert(!self.writing);
+        assert(self.scratch.len == self.page_size);
+        for (self.shards) |*shard| shard.deinit(self.gpa);
+        self.gpa.free(self.shards);
+        self.snapshots.deinit(self.gpa);
+        self.gpa.free(self.scratch);
+        self.* = undefined;
+    }
+
+    pub fn check_invariants(self: *const Store) void {
+        assert(self.committed < frame.lsn_limit);
+        assert(self.scratch.len == self.page_size);
+        assert(self.writing or !self.handed);
+        assert(self.shards.len <= shards_max);
+        assert(!self.handed or self.waiting >= 1);
+        if (self.disk) |*disk| disk.check_invariants();
+    }
+
+    /// The last commit, for as long as `Snapshot.end` is not called.
+    pub fn begin_read(self: *Store, io: Io) error{OutOfMemory}!Snapshot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        assert(self.committed >= frame.lsn_first);
+        try self.snapshots.begin(self.gpa, self.committed);
+        assert(self.snapshots.oldest().? <= self.committed);
+        return .{ .store = self, .lsn = self.committed };
+    }
+
+    /// Begins the one transaction that may write, on top of the last commit. Waits for its turn up
+    /// to `timeout`, then `Timeout`; `Canceled` when the task is. `target` stays where it is until
+    /// `commit` or `rollback`.
+    pub fn begin_write(
+        self: *Store,
+        target: *Transaction,
+        io: Io,
+        timeout: Io.Timeout,
+    ) Error!void {
+        try self.take_turn(io, timeout);
+        errdefer self.end_turn(io);
+
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        if (self.disk) |*disk| {
+            // A sync has failed: before anything new is written, the old has to be safe.
+            if (disk.failed) try write_back.finish(self, io);
+        }
+        try target.begin(io, self);
+        assert(self.writing);
+    }
+
+    /// Moves what is in the log into the page file, as far as the readers let it.
+    pub fn checkpoint(self: *Store, io: Io) Error!void {
+        try self.take_turn(io, .none);
+        defer self.end_turn(io);
+
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        const disk = if (self.disk) |*disk| disk else return;
+        if (disk.failed) return write_back.finish(self, io);
+        try write_back.advance(self, io);
+        assert(!disk.failed);
+    }
+
+    fn take_turn(self: *Store, io: Io, timeout: Io.Timeout) Error!void {
+        const deadline = timeout.toDeadline(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (!self.writing) {
+            assert(!self.handed);
+            self.writing = true;
+            return;
+        }
+        self.waiting += 1;
+        defer self.waiting -= 1;
+        while (true) {
+            const result = self.turn.waitTimeout(io, &self.mutex, deadline);
+            assert(self.writing);
+            if (self.handed) { // Also for one who has just given up waiting: somebody must take it.
+                self.handed = false;
+                return;
+            }
+            result catch |err| return errors.map(err);
+        }
+    }
+
+    /// Hands the turn to one who waits for it, if there is one.
+    pub fn end_turn(self: *Store, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        assert(self.writing);
+        assert(!self.handed);
+        if (self.waiting > 0) {
+            self.handed = true;
+            self.turn.signal(io);
+        } else self.writing = false;
+    }
+
+    /// The part of the store that page `id` belongs to.
+    pub fn shard_of(self: *Store, id: u32) *Shard {
+        assert(std.math.isPowerOfTwo(self.shards.len));
+        assert(id >= 1);
+        return &self.shards[id & (self.shards.len - 1)];
+    }
+
+    /// Page `id` as a reader at commit `upto` sees it, pinned in the cache.
+    pub fn read(self: *Store, io: Io, id: u32, upto: Lsn) Error!View {
+        assert(upto < frame.lsn_limit);
+        if (id == 0) return error.Corrupted; // Not a page of a caller, whatever it has read.
+        const disk = if (self.disk) |*disk| disk else null;
+        return self.shard_of(id).read(io, self.gpa, disk, id, upto);
+    }
+
+    pub fn release(self: *Store, io: Io, view: View) void {
+        assert(view.slot != slot_none);
+        assert(view.bytes.len == self.page_size);
+        self.shard_of(view.id).release(io, self.gpa, view);
+    }
+
+    /// True when no commit has ever written page `id`. For the one who has the turn.
+    pub fn is_unwritten(self: *Store, io: Io, id: u32) Error!bool {
+        assert(self.writing);
+        const disk = &self.disk.?;
+        const shard = self.shard_of(id);
+        shard.lock(io);
+        const version = shard.versions.find(id, self.committed);
+        shard.unlock(io);
+        if (version != null) return false;
+        assert(self.scratch.len == self.page_size);
+        const place = disk.locate(io, id, null) catch return true; // Past the end of the file.
+        return disk.is_blank(io, place.pages, self.scratch);
+    }
+
+    /// Versions in the log, of all pages. For tests, while nobody writes.
+    pub fn versions_count(self: *Store, io: Io) u32 {
+        assert(self.shards.len >= 1);
+        var count: u32 = 0;
+        for (self.shards) |*shard| {
+            shard.lock(io);
+            defer shard.unlock(io);
+
+            count += shard.versions.count;
+        }
+        return count;
+    }
+};
+
+test {
+    _ = @import("store_test.zig"); // Contract tests live in their own files (800-line limit).
+}

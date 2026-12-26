@@ -14,7 +14,9 @@
 //!     `dirClose`, `dirCreateFile`, `dirOpenFile`, `dirRead` (listing), `fileClose`,
 //!     `fileLength`, `fileSetLength`, `fileStat`, `fileLock`, `fileTryLock`, `fileUnlock`,
 //!     `checkCancel`: everything `strata.file.File` and `kv.Db.open` use. `fileSetLength` is
-//!     not recorded by the durable undo log (a resize is treated as durable at once).
+//!     not recorded by the durable undo log (a resize is treated as durable at once). For
+//!     `store.Store` also `dirAccess`, `dirDeleteDir`, `dirRename`, `swapCancelProtection` and
+//!     the futex calls.
 //!   - `dirDeleteFile` (segment reclaim): counted; from call number `delete_fail_after` it fails
 //!     with `error.AccessDenied` without reaching the inner `Io`, else it forwards.
 //! Any other `Io` operation through the wrapper is not supported: use the inner `Io` directly.
@@ -27,8 +29,8 @@
 //! files already open through the wrapper are modeled; file creation, deletion and directory
 //! entries are not. Without a `Durable`, `crash()` does nothing.
 //!
-//! Power cut mode (`Plan.disk`): every write, resize, create, delete and sync is told to a
-//! `power_cut.Disk`, which models what a disk may hold after a cut and decides when the power
+//! Power cut mode (`Plan.disk`): every write, resize, create, delete, sync and failed sync is told
+//! to a `power_cut.Disk`, which models what a disk may hold after a cut and decides when the power
 //! goes off; from then on each of them fails without reaching the inner `Io`. A sync only reaches
 //! the model. Use it alone, not with `durable` or a write fault.
 //!
@@ -126,6 +128,10 @@ pub const FaultIo = struct {
         target.vtable.futexWaitUncancelable = forward_futex_wait_uncancelable;
         target.vtable.futexWake = forward_futex_wake;
         target.vtable.sleep = forward_sleep;
+        target.vtable.dirAccess = forward_dir_access;
+        target.vtable.dirDeleteDir = forward_dir_delete_dir;
+        target.vtable.dirRename = forward_dir_rename;
+        target.vtable.swapCancelProtection = forward_swap_cancel_protection;
         assert(target.write_calls == 0);
         assert(target.read_calls == 0);
         assert(target.sync_calls == 0);
@@ -176,8 +182,60 @@ fn forward_dir_create_dir(
 ) Dir.CreateDirError!void {
     const self = self_of(userdata);
     assert(sub_path.len > 0);
-    assert(self.inner.vtable.dirCreateDir != forward_dir_create_dir);
-    return self.inner.vtable.dirCreateDir(self.inner.userdata, dir, sub_path, permissions);
+    const inner = self.inner;
+    assert(inner.vtable.dirCreateDir != forward_dir_create_dir);
+    if (self.plan.disk) |disk| {
+        if (!disk.admit()) return error.NoSpaceLeft;
+    }
+    try inner.vtable.dirCreateDir(inner.userdata, dir, sub_path, permissions);
+    const disk = self.plan.disk orelse return;
+    const created = dir.openDir(inner, sub_path, .{}) catch return error.Unexpected;
+    defer created.close(inner);
+
+    const parent = inode_of(inner, dir_as_file(dir));
+    disk.created_dir(parent, sub_path, inode_of(inner, dir_as_file(created)));
+}
+
+fn forward_dir_access(
+    userdata: ?*anyopaque,
+    dir: Dir,
+    sub_path: []const u8,
+    options: Dir.AccessOptions,
+) Dir.AccessError!void {
+    const self = self_of(userdata);
+    assert(sub_path.len > 0);
+    assert(self.inner.vtable.dirAccess != forward_dir_access);
+    return self.inner.vtable.dirAccess(self.inner.userdata, dir, sub_path, options);
+}
+
+/// Counts as a change for the disk model, not as a file deletion for the plan.
+fn forward_dir_delete_dir(
+    userdata: ?*anyopaque,
+    dir: Dir,
+    sub_path: []const u8,
+) Dir.DeleteDirError!void {
+    const self = self_of(userdata);
+    assert(sub_path.len > 0);
+    assert(self.inner.vtable.dirDeleteDir != forward_dir_delete_dir);
+    if (self.plan.disk) |disk| {
+        if (!disk.admit()) return error.AccessDenied;
+    }
+    try self.inner.vtable.dirDeleteDir(self.inner.userdata, dir, sub_path);
+    if (self.plan.disk) |disk| disk.deleted(inode_of(self.inner, dir_as_file(dir)), sub_path);
+}
+
+fn forward_dir_rename(
+    userdata: ?*anyopaque,
+    old_dir: Dir,
+    old_path: []const u8,
+    new_dir: Dir,
+    new_path: []const u8,
+) Dir.RenameError!void {
+    const self = self_of(userdata);
+    assert(self.inner.vtable.dirRename != forward_dir_rename);
+    assert(self.plan.disk == null); // The disk model does not know renames.
+    const inner = self.inner;
+    return inner.vtable.dirRename(inner.userdata, old_dir, old_path, new_dir, new_path);
 }
 
 fn forward_dir_open_dir(
@@ -297,7 +355,10 @@ fn sync_file(userdata: ?*anyopaque, file: File) File.SyncError!void {
     const index = self.sync_calls;
     self.sync_calls +|= 1;
     if (self.plan.sync_fail_after) |after| {
-        if (index >= after) return error.InputOutput;
+        if (index >= after) {
+            if (self.plan.disk) |disk| disk.sync_failed(inode_of(self.inner, file));
+            return error.InputOutput;
+        }
     }
     if (self.plan.disk) |disk| { // The model alone says what is durable: no real sync.
         if (!disk.admit()) return error.InputOutput;
@@ -364,6 +425,16 @@ fn forward_check_cancel(userdata: ?*anyopaque) Io.Cancelable!void {
     assert(self.inner.vtable.checkCancel != forward_check_cancel);
     assert(self.inner.userdata != userdata); // Forward the inner userdata, never ours.
     return self.inner.vtable.checkCancel(self.inner.userdata);
+}
+
+fn forward_swap_cancel_protection(
+    userdata: ?*anyopaque,
+    new: Io.CancelProtection,
+) Io.CancelProtection {
+    const self = self_of(userdata);
+    assert(self.inner.vtable.swapCancelProtection != forward_swap_cancel_protection);
+    assert(self.inner.userdata != userdata); // Forward the inner userdata, never ours.
+    return self.inner.vtable.swapCancelProtection(self.inner.userdata, new);
 }
 
 fn forward_futex_wait(

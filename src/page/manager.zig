@@ -73,6 +73,8 @@ pub const PageManager = struct {
     count_published: u32,
     freelist_head: ?Id,
     wal_lsn: u64,
+    /// Where the next log begins, for a file that keeps none between two uses (ADR-0006); else 0.
+    log_start_lsn: u64,
     page_count_max: u32,
     /// A sync failed: every later one fails too, and `count_synced` stays.
     sync_failed: bool,
@@ -122,6 +124,7 @@ pub const PageManager = struct {
             .count_published = 1,
             .freelist_head = null,
             .wal_lsn = 0,
+            .log_start_lsn = 0,
             .page_count_max = options.page_count_max,
             .sync_failed = false,
             .freelist_damaged = false,
@@ -165,6 +168,7 @@ pub const PageManager = struct {
             .count_published = file_header.page_count,
             .freelist_head = file_header.freelist_head,
             .wal_lsn = file_header.wal_lsn,
+            .log_start_lsn = file_header.log_start_lsn,
             .page_count_max = options.page_count_max,
             .sync_failed = false,
             .freelist_damaged = false,
@@ -216,6 +220,16 @@ pub const PageManager = struct {
         assert(@backingInt(id) < self.page_count);
         header.encode(buf, id, page_header);
         try self.file.writeAtAll(io, buf, self.page_offset(id));
+    }
+
+    /// Writes a page whose header and checksum are stamped already, as it is: one that comes from
+    /// the log. Preconditions as for `write`; `page` must decode as page `id`.
+    pub fn write_image(self: *PageManager, io: Io, id: Id, page: []const u8) WriteError!void {
+        assert(page.len == self.page_size);
+        assert(@backingInt(id) >= 1);
+        assert(@backingInt(id) < self.page_count);
+        assert(header.type_valid(id, @backingInt(header.peek(page).page_type)));
+        try self.file.writeAtAll(io, page, self.page_offset(id));
     }
 
     /// Returns an id no live page uses: the most recently freed page, or a new page at the end
@@ -340,6 +354,31 @@ pub const PageManager = struct {
         assert(self.wal_lsn >= previous);
     }
 
+    /// Page 0 names no checkpoint any more (`wal_lsn` 0): the file has all that its log had, so the
+    /// log can go once the caller's `sync` returned. The next log begins at `start_lsn`, which lies
+    /// past every LSN of this one, so no page has a newer one (ADR-0006 section 3). One write, with
+    /// the atomicity of `set_wal_lsn`. On error nothing changed in memory.
+    pub fn detach_log(self: *PageManager, io: Io, start_lsn: u64) WriteError!void {
+        assert(start_lsn > self.wal_lsn);
+        assert(start_lsn >= self.log_start_lsn);
+        var scratch: [header.page_size_max]u8 = @splat(0);
+        const previous = .{ self.wal_lsn, self.log_start_lsn };
+        self.wal_lsn = 0; // `write_file_header` reads both; restored on error.
+        self.log_start_lsn = start_lsn;
+        errdefer self.wal_lsn, self.log_start_lsn = previous;
+
+        try self.write_file_header(io, &scratch, self.freelist_head);
+        assert(self.wal_lsn == 0);
+    }
+
+    /// Lets the syncs of this file succeed again after one has failed. Only for a caller that
+    /// writes every page once more that it has written since the last sync that succeeded.
+    pub fn sync_again(self: *PageManager) void {
+        assert(self.count_published <= self.count_synced);
+        assert(self.count_synced <= self.page_count);
+        self.sync_failed = false;
+    }
+
     /// Makes every completed write durable per the file's `SyncPolicy` (a no-op for `.none`),
     /// then page 0 name every page: one file sync, and a page 0 write and a second sync when the
     /// file grew since page 0 was last written. A failed sync is never retried: every later one
@@ -444,6 +483,7 @@ pub const PageManager = struct {
             .page_count = self.count_synced,
             .freelist_head = freelist_head,
             .wal_lsn = self.wal_lsn,
+            .log_start_lsn = self.log_start_lsn,
         });
         try self.file.writeAtAll(io, page, 0);
         self.count_published = self.count_synced;

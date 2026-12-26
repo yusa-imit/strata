@@ -63,7 +63,8 @@ saves nothing).
 | 0 | none | never valid; a typed page is never zero |
 | 1 | `file_header` | valid only at id 0, and id 0 must have it |
 | 2 | `free_trunk` | §7 |
-| 3–15 | page layer | reserved |
+| 3 | `store_meta` | ADR-0006 §2 |
+| 4–15 | page layer | reserved |
 | 16–31 | B+Tree | reserved for the §4.6 ADR (leaf, internal, overflow) |
 | 32–127 | strata | reserved |
 | 128–255 | consumer | accepted as-is; layout owned by the consumer (e.g. silica heap pages) |
@@ -152,9 +153,10 @@ twice.
 | 32 | 4 | `freelist_head` | first trunk id; `0` = empty; else `< page_count` |
 | 36 | 4 | `reserved` | must be `0` (keeps `wal_lsn` 8-aligned) |
 | 40 | 8 | `wal_lsn` | `u64`, stored as given; `0` at `create`; meaning owned by plan 004 |
-| 48 | page_size − 48 | tail | must be all zero |
+| 48 | 8 | `log_start_lsn` | `u64`, stored as given; `0` at `create`; meaning owned by ADR-0006 |
+| 56 | page_size − 56 | tail | must be all zero |
 
-`file_header_size: u32 = 48`, comptime-asserted `<= page_size_min`.
+`file_header_size: u32 = 56`, comptime-asserted `<= page_size_min`. (48 until ADR-0006; see §8.)
 
 **Open sequence (bounded by design).**
 
@@ -299,6 +301,9 @@ change.
   width, the checksum rule, the meaning of an existing field, or a capacity formula.
 - **This change does not bump it:** assigning a value inside a reserved `page_type` range. Older
   readers fail closed on that page with `Corrupted`. The existing layouts are unchanged.
+- **Nor did `log_start_lsn`** (ADR-0006), which took 8 bytes of the zero tail of page 0. It is `0` in
+  every file that existed before, and in every file but a store's, so those keep their bytes. An
+  older reader refuses a store with `Corrupted`, and could not have read its pages anyway.
 - No migration tooling exists, because there is no earlier format to migrate from.
 - `lsn` (page header) and `wal_lsn` (file header) are opaque `u64` values. The page layer stores
   them as given and never compares them. `0` means "no LSN" (never logged). WAL-before-data
@@ -309,7 +314,7 @@ change.
 
 ```zig
 pub const header_size: u32 = 24;
-pub const file_header_size: u32 = 48;
+pub const file_header_size: u32 = 56;
 pub const page_size_min: u32 = 512;
 pub const page_size_max: u32 = 65536;
 pub const format_version: u16 = 1;
@@ -351,8 +356,9 @@ on review.
 - 4 bytes per page of padding. A 2 TiB ceiling at 512 B pages.
 - The page id is not recoverable from a misplaced page: we detect misplacement but cannot say
   where the page came from.
-- Rejecting non-zero reserved bytes means even an additive file-header field needs a version bump.
-  This is the intended price of failing closed.
+- Rejecting non-zero reserved bytes means even an additive file-header field needs a version bump,
+  unless it stays zero in every file that an older reader could have used. This is the intended
+  price of failing closed.
 - Duplicate ids in the freelist are not detectable by decode without a bitmap. The walk at open
   (§7) finds them; between two opens they are guarded by `free` assertions and the model test.
 - In-page offsets at 64 KiB need 17 bits, so a `u16` slot offset cannot address byte 65536. The

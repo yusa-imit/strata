@@ -316,6 +316,15 @@ is none, as nothing is known to be on the disk.
 kernel may already have dropped the dirty pages (fsyncgate). The writer latches the error until
 it is reopened through recovery.
 
+**Reopening.** What a reader sees after a restart is no proof of what the disk has. The last process
+may have been killed between the write and the sync. Its sync may have failed, and then the kernel
+shows the frames but takes them for clean, so that a sync now succeeds without writing them. Before
+`Writer.init` calls the log durable, and before redo builds on it (`Recovery.sync_log`), the end of
+the log is therefore written once more, byte for byte, and synced. It starts at the last claim of the
+log about itself: a commit point under `commit_frames`, the `durable_lsn` of a `synced` frame under
+`synced_frames`. Without one it is the newest segment, or under `synced_frames` all of them, because
+a repair (section 10) leaves one behind that was never synced.
+
 **Failed write.** Any other error leaves the writer as it was: a write that failed has moved
 nothing, and the next frame goes to the same place. Part of the failed frame may stay behind the
 end of the log until then. It is not intact, so it reads as a torn tail. A rotation that fails

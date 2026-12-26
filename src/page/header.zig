@@ -18,7 +18,7 @@ const assert = std.debug.assert;
 const codec = @import("../codec.zig");
 
 pub const header_size: u32 = 24;
-pub const file_header_size: u32 = 48;
+pub const file_header_size: u32 = 56;
 pub const page_size_min: u32 = 512;
 pub const page_size_max: u32 = 65536;
 pub const format_version: u16 = 1;
@@ -32,6 +32,8 @@ pub const Id = enum(u32) { file_header = 0, _ };
 pub const Type = enum(u8) {
     file_header = 1,
     free_trunk = 2,
+    /// Page 1 of a `store` (ADR-0006 section 2).
+    store_meta = 3,
     btree_leaf = 16,
     btree_internal = 17,
     btree_overflow = 18,
@@ -45,6 +47,8 @@ pub const FileHeader = struct {
     page_count: u32,
     freelist_head: ?Id,
     wal_lsn: u64,
+    /// Where the next log of a file that keeps none between two uses begins; 0 for the others.
+    log_start_lsn: u64 = 0,
 };
 
 pub const DecodeError = error{ Unwritten, Corrupted, ChecksumMismatch };
@@ -61,12 +65,14 @@ const offset_page_count: u32 = 28;
 const offset_freelist_head: u32 = 32;
 const offset_file_reserved: u32 = 36;
 const offset_wal_lsn: u32 = 40;
+const offset_log_start_lsn: u32 = 48;
 const type_consumer_min: u8 = 128;
 
 comptime {
     assert(header_size == offset_lsn + 8);
     assert(header_size % 8 == 0); // Payload `u64`s stay 8-aligned.
-    assert(file_header_size == offset_wal_lsn + 8);
+    assert(offset_log_start_lsn == offset_wal_lsn + 8);
+    assert(file_header_size == offset_log_start_lsn + 8);
     assert(file_header_size % 8 == 0);
     assert(file_header_size <= page_size_min);
     assert(offset_checksum + 4 == offset_reserved);
@@ -111,18 +117,20 @@ fn magic_is_zero(page: []const u8) bool {
     return std.mem.allEqual(u8, page[offset_magic..][0..magic.len], 0);
 }
 
-/// True when the type byte is legal at `id` (ADR section 1): `file_header` only at id 0 and
-/// nothing else there; `free_trunk`, the B+Tree types 16..18 (ADR-0004 section 1) and consumer
-/// types (128..255) elsewhere.
+/// True when the type byte is legal at `id` (ADR section 1): `file_header` only at id 0 and nothing
+/// else there; `free_trunk`, `store_meta`, the B+Tree types 16..18 (ADR-0004 section 1) and
+/// consumer types (128..255) elsewhere.
 pub fn type_valid(id: Id, type_byte: u8) bool {
     const file_header_byte: u8 = @backingInt(Type.file_header);
     const free_trunk_byte: u8 = @backingInt(Type.free_trunk);
+    const store_meta_byte: u8 = @backingInt(Type.store_meta);
     assert(file_header_byte != free_trunk_byte);
     if (id == .file_header) return type_byte == file_header_byte;
     const btree_first: u8 = @backingInt(Type.btree_leaf);
     const btree_last: u8 = @backingInt(Type.btree_overflow);
     assert(btree_first < btree_last);
     if (type_byte >= btree_first and type_byte <= btree_last) return true;
+    if (type_byte == store_meta_byte) return true;
     return type_byte == free_trunk_byte or type_byte >= type_consumer_min;
 }
 
@@ -188,6 +196,14 @@ pub fn peek(page: []const u8) Header {
     return .{ .page_type = @fromBackingInt(page[offset_type]), .lsn = get(u64, page, offset_lsn) };
 }
 
+/// Overwrites only the type byte of an in-memory page, as `poke_lsn` does the lsn. Precondition:
+/// `page.len` is a valid page size.
+pub fn poke_type(page: []u8, page_type: Type) void {
+    assert(page.len <= page_size_max);
+    assert(page_len_valid(page.len));
+    page[offset_type] = @backingInt(page_type);
+}
+
 /// Overwrites only the lsn field of an in-memory page; the checksum goes stale until the next
 /// `encode` (the buffer pool's write-back). Precondition: `page.len` is a valid page size.
 pub fn poke_lsn(page: []u8, lsn: u64) void {
@@ -216,6 +232,7 @@ pub fn encode_file_header(page: []u8, file_header: FileHeader) void {
     const head_raw: u32 = if (file_header.freelist_head) |head| @backingInt(head) else 0;
     put(u32, page, offset_freelist_head, head_raw);
     put(u64, page, offset_wal_lsn, file_header.wal_lsn);
+    put(u64, page, offset_log_start_lsn, file_header.log_start_lsn);
     encode(page, .file_header, .{ .page_type = .file_header, .lsn = 0 });
     assert(get(u32, page, offset_file_reserved) == 0);
 }
@@ -241,6 +258,7 @@ pub fn decode_file_header(page: []const u8) DecodeError!FileHeader {
         .page_count = page_count,
         .freelist_head = head,
         .wal_lsn = get(u64, page, offset_wal_lsn),
+        .log_start_lsn = get(u64, page, offset_log_start_lsn),
     };
 }
 
