@@ -14,7 +14,8 @@
 //!
 //! A log may also stand alone, without a page file: `Writer` with `TailRule.synced_frames`,
 //! `wal/reclaim.zig` (`Reclaim`: a checkpoint that names its start in the log itself, and the
-//! deletion of the segments before it) and `Recovery.find_start`.
+//! deletion of the segments before it) and `Recovery.find_start`. Its records may be longer than
+//! a frame: `wal/long_record.zig` writes them in parts, and `Joiner` puts them together again.
 //!
 //! Status: landed (plan 004, WAL format v1 per `docs/adr/0003-wal-format.md`). Group commit
 //! is `Writer.commit`; its machinery lives in `wal/group_commit.zig`, which is internal.
@@ -36,6 +37,8 @@ pub const commit_scan = @import("wal/commit_scan.zig");
 pub const CommitScan = commit_scan.CommitScan;
 pub const redo = @import("wal/redo.zig");
 pub const PageRedo = redo.PageRedo;
+pub const long_record = @import("wal/long_record.zig");
+pub const Joiner = long_record.Joiner;
 pub const reclaim = @import("wal/reclaim.zig");
 pub const Reclaim = reclaim.Reclaim;
 pub const checkpoint = @import("wal/checkpoint.zig");

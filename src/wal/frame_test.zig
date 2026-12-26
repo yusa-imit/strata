@@ -279,7 +279,7 @@ test "frame: empty record payload is a valid 17-byte frame" {
 
 test "frame: type 0 and the reserved ranges are Corrupted after the checksum" {
     var out: [64]u8 = undefined;
-    for ([_]u8{ 0, 4, 5, 6, 15, 16, 64, 126, 127 }) |type_byte| {
+    for ([_]u8{ 0, 4, 5, 6, 7, 15, 16, 64, 126, 127 }) |type_byte| {
         const used = try raw_frame(testing.allocator, &out, 10, 10, type_byte, "xy");
         try testing.expectError(error.Corrupted, f.decode(out[0..used], 10));
         try testing.expect(f.intact(out[0..used], 10)); // Never a crash artifact.
