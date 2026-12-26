@@ -17,6 +17,10 @@ All notable changes to this project are documented in this file. The format foll
   note early.
 - `Writer.commit` may overlap an `append`, so one thread goes on writing while others wait for the
   disk. `Writer.durable` reads how far the log is durable from any thread.
+- A log can stand alone, without a page file, and still let go of its past: `Reclaim.checkpoint`
+  names in the log the frame at which a replay starts, and deletes the segments before it.
+  `Writer.start_segment` makes room for that and `Recovery.find_start` finds the start again. The
+  same steps repair a log after a failed sync without reopening it (ADR-0003 section 10).
 - For callers of the parts: `wal.segment.TailRule`, `Recovery.sync_log` (makes a log durable before
   redo builds on it), `Checkpoint.adopt` (lets a reopened log finish a reclaim that a crash cut
   short) and `PageManager.sync_writes` (one file sync, page 0 left as it is).
@@ -94,6 +98,9 @@ database of the build before opens in this one, and back.
 - After a killed process, recovery built on log frames, and on a segment's name, that no sync had
   covered: a power cut soon after could lose acknowledged writes or mix old and new pages. Both
   are made durable first.
+- A process killed right after it had written the header of a log segment left one that no sync
+  covered, and the next one appended behind it. A power cut could then take the header alone, and
+  the log did not open. `Writer.init` now syncs a segment without frames too.
 - Deleting several log segments at one checkpoint could leave a hole in the log, which `open`
   refuses. Each deletion is now durable before the next.
 - A checkpoint cut short before it deleted old segments could leave a full log, and the first

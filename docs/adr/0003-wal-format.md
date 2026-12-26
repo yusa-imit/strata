@@ -375,6 +375,23 @@ the indices is `Corrupted` for the reader. The active segment is never deleted. 
 crash cut short is finished by a later one: `Checkpoint.adopt` takes over the start that
 recovery used.
 
+**A log without pages.** Nothing else names the start of such a log, so it does so itself: `R` is
+the `redo_lsn` of its last `checkpoint` frame, or `lsn_first` if it has none. Its owner writes all
+that it would get from a replay, a snapshot, and then the frame that points at it:
+1. start a new segment, so that all the older ones can go;
+2. write the snapshot, in as many frames as it takes, the first one at LSN `S`;
+3. commit a `checkpoint` frame with `redo_lsn = S`;
+4. reclaim below `S`.
+
+After a crash before step 3 is durable, a replay starts at the old `R` and meets a snapshot that
+is not complete. It stands for what was replayed before it, so it can be passed over.
+
+**Repair after a failed sync.** The owner of a log without pages has everything in memory, so it
+need not reopen the log. The same steps repair it, with three differences. The old segment is left
+without a sync, as nobody can tell what is in it. `commit` fails until step 4 is through, because
+damage in an older segment is always reported: a power cut before that can leave a log that does
+not open. And nothing before `S` was acknowledged by a commit that came after the failure.
+
 ### 11. Golden bytes: segment 1 with two frames (72 bytes)
 
 Segment 1 (`first_lsn = 1`) holds a `record` with payload `"strata"` at LSN 1, then a
@@ -473,15 +490,16 @@ segment_bytes_max }` and exposes `init(target, io, gpa, dir, options)`, `append(
 `next_lsn`, `last_lsn` and `durable_lsn` (inclusive: the LSN of the last durable frame). `init`
 reads the log through `Reader`: `TornWrite` becomes `error.RecoveryRequired`, a newest segment
 that is `Unwritten` is deleted and created again at the end LSN of its predecessor, and one with
-a partial non-zero header is `RecoveryRequired`. Frames read back may never have been synced, so
-`init` of a non-empty log syncs the newest segment and the directory once (not under `.none`)
-before `durable_lsn` becomes the last LSN read; a failing sync fails `init`. `append` returns
-`PayloadTooLarge`, `InvalidFrame`, `LsnExhausted` (a frame may not end at `2^63`), `SegmentLimit`
-or `SegmentIndexExhausted` without side effects; a failed sync latches the writer (`Failed`), as
-section 9 requires, and any other I/O error leaves it as it was. A non-newest
-segment whose header `first_lsn` does not grow, or lies beyond the previous file's bytes, is
-`Corrupted` at `open`; the exact `first_lsn == end LSN of the previous frames` rule is checked
-when `next` crosses the boundary, because a zero tail hides the end until then.
+a partial non-zero header is `RecoveryRequired`. What `init` finds may never have been synced, a
+header without frames behind it included. So it syncs the newest segment and the directory once
+(not under `.none`) before `durable_lsn` becomes the last LSN read; a failing sync fails `init`.
+`append` returns `PayloadTooLarge`, `InvalidFrame`, `LsnExhausted` (a frame may not end at
+`2^63`), `SegmentLimit` or `SegmentIndexExhausted` without side effects; a failed sync latches the
+writer (`Failed`), as section 9 requires, and any other I/O error leaves it as it was. A
+non-newest segment whose header `first_lsn` does not grow, or lies beyond the previous file's
+bytes, is `Corrupted` at `open`; the exact `first_lsn == end LSN of the previous frames` rule is
+checked when
+`next` crosses the boundary, because a zero tail hides the end until then.
 
 ### Rejected alternatives
 

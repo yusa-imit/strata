@@ -2,7 +2,10 @@
 //! caller appends records, syncs now and then and is told by `commit` what is on the disk. What
 //! a cut leaves (`power_cut.zig`) must always open, and hold every record that a `commit`
 //! covered, in order and without a hole; records that none covered may be there or not. Some
-//! records are appended while a sync runs, as by another thread. Before
+//! records are appended while a sync runs, as by another thread. Now and then the caller writes a
+//! snapshot and lets go of what is before it (`wal/reclaim.zig`), and it does so when a sync has
+//! failed. What the records and snapshots stand for is a number, how many records there were.
+//! Before
 //! the cut the process may have been killed and started again a few times, and the cut may fall
 //! into the recovery after the last one. One of the disks is the start of the next round.
 //! Everything is reproducible from the seed. I/O goes through `std.testing.io`.
@@ -16,6 +19,7 @@ const fault_io = @import("fault_io.zig");
 const power_cut = @import("power_cut.zig");
 const frame = @import("../wal/frame.zig");
 const reader = @import("../wal/reader.zig");
+const Reclaim = @import("../wal/reclaim.zig").Reclaim;
 const recovery = @import("../wal/recovery.zig");
 const segment = @import("../wal/segment.zig");
 const writer_mod = @import("../wal/writer.zig");
@@ -41,6 +45,10 @@ const overlap_max: u32 = 2;
 const record_len_max: u32 = 1700;
 const segments_max: u32 = 4096;
 const segment_bytes_max: u64 = 9000;
+/// A frame of a snapshot: how many records there were, its number and that of all its frames,
+/// three `u32`, then filler.
+const snapshot_type: frame.Type = @fromBackingInt(128);
+const snapshot_frames_max: u32 = 9;
 /// The directory of the log in the model of the disk.
 const log_path = "log";
 
@@ -54,6 +62,23 @@ const Stats = struct {
     segments: u32 = 0,
     /// Records appended while a sync ran.
     overlapped: u32 = 0,
+    /// Snapshots that a checkpoint has made the start of the log, and those after a failed sync.
+    snapshots: u32 = 0,
+    repairs: u32 = 0,
+    /// Images without the first segment.
+    reclaimed: u32 = 0,
+    /// Images that did not open, because the cut fell into a repair.
+    refused: u32 = 0,
+
+    fn add(self: *Stats, other: Stats) void {
+        const segments = @max(self.segments, other.segments);
+        assert(other.short <= other.images);
+        inline for (@typeInfo(Stats).@"struct".field_names) |name| {
+            @field(self, name) += @field(other, name);
+        }
+        self.segments = segments;
+        assert(self.short <= self.images);
+    }
 };
 
 /// Initialised in place: the fault wrapper points at the disk model.
@@ -70,8 +95,12 @@ const Run = struct {
     records: std.ArrayList(u32),
     /// So many of them were on the disk, as `commit` or the last open said.
     acknowledged: usize,
+    /// A sync has failed, and the snapshot that makes up for it is not complete.
+    in_doubt: bool,
     /// How many records the replay that runs has seen.
     replayed: usize,
+    /// How many more frames the snapshot has that the replay is in.
+    snapshot_rest: u32,
     /// Number of the directory that holds the log the round starts from.
     base: u32,
     stats: Stats,
@@ -87,7 +116,9 @@ const Run = struct {
             .sync_file = undefined,
             .records = .empty,
             .acknowledged = 0,
+            .in_doubt = false,
             .replayed = 0,
+            .snapshot_rest = 0,
             .base = 0,
             .stats = .{},
         };
@@ -147,21 +178,25 @@ const Run = struct {
             const span = if (random.boolean()) changes_open else ops_max * changes_per_op;
             run.disk.cut_after = run.disk.calls + random.uintLessThan(u32, span);
             try run.live(dir);
+            if (run.in_doubt) break; // One fault more than a log can make up for.
         }
         run.stats.kills += kills;
         for (0..images_per_round) |_| {
             const seed = random.int(u64);
             errdefer std.log.err("cut at change {d}, image {x}", .{ run.disk.calls, seed });
-            const found = try run.check_image("image", seed);
-            try run.check_more("image", found);
+            if (try run.check_image("image", seed)) |found| try run.check_more("image", found);
             try run.tmp.dir.deleteTree(io, "image");
         }
         run.base += 1;
         var name_buf: [16]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "base{d}", .{run.base});
-        const kept = try run.check_image(name, random.int(u64));
+        const kept = for (0..64) |_| {
+            if (try run.check_image(name, random.int(u64))) |found| break found;
+            try run.tmp.dir.deleteTree(io, name);
+        } else (try run.check_image(name, null)).?; // Everything got through.
         run.records.shrinkRetainingCapacity(kept);
         run.acknowledged = kept; // The model of the disk takes what it starts with as durable.
+        run.in_doubt = false;
     }
 
     /// One life of the process, until the disk fails or it has done enough.
@@ -176,7 +211,8 @@ const Run = struct {
         defer w.deinit(over, gpa);
 
         run.acknowledged = run.records.items.len; // `init` has synced what it found.
-        for (0..ops_max) |_| run.op(&w, over) catch |err| return run.excuse(err);
+        var segments: Reclaim = .init(&w);
+        for (0..ops_max) |_| run.op(&w, &segments, over) catch |err| return run.excuse(err);
         run.disk.cut_after = run.disk.calls; // Killed between two ops.
         run.stats.segments = @max(run.stats.segments, w.live_count);
     }
@@ -188,7 +224,7 @@ const Run = struct {
         if (!run.disk.is_off()) return err;
     }
 
-    fn op(run: *Run, w: *Writer, over: Io) !void {
+    fn op(run: *Run, w: *Writer, segments: *Reclaim, over: Io) !void {
         const random = run.prng.random();
         assert(run.acknowledged <= run.records.items.len);
         assert(w.durable_lsn <= w.last_lsn);
@@ -200,7 +236,41 @@ const Run = struct {
             run.acknowledged = covered;
             return;
         }
-        return run.append(w, over);
+        if (random.uintLessThan(u32, 16) == 0) return run.rewrite(w, segments, over);
+        if (random.uintLessThan(u32, 32) != 0) return run.append(w, over);
+        run.fio.plan.sync_fail_after = run.fio.sync_calls;
+        const result = w.commit(over, w.last_lsn);
+        run.fio.plan.sync_fail_after = null;
+        result catch |err| {
+            if (run.disk.is_off()) return err;
+            run.in_doubt = true;
+            try run.rewrite(w, segments, over);
+            run.stats.repairs += 1;
+        };
+        run.in_doubt = false; // There was nothing to sync, or it has been made up for.
+    }
+
+    /// Writes a snapshot and makes it the start of the log.
+    fn rewrite(run: *Run, w: *Writer, segments: *Reclaim, over: Io) !void {
+        const random = run.prng.random();
+        const covered: u32 = @intCast(run.records.items.len);
+        const count = random.intRangeAtMost(u32, 1, snapshot_frames_max);
+        assert(run.committing == null);
+        try w.start_segment(over);
+        var buf: [record_len_max]u8 = @splat(0x5a);
+        var first_lsn: frame.Lsn = 0;
+        for (0..count) |index| {
+            for ([_]u32{ covered, @intCast(index), count }, 0..) |number, at| {
+                std.mem.writeInt(u32, buf[at * 4 ..][0..4], number, .little);
+            }
+            const len = random.intRangeAtMost(u32, 12, record_len_max);
+            const lsn = try w.append(over, snapshot_type, buf[0..len]);
+            if (first_lsn == 0) first_lsn = lsn;
+        }
+        assert(first_lsn >= frame.lsn_first);
+        _ = try segments.checkpoint(over, first_lsn);
+        run.acknowledged = covered;
+        run.stats.snapshots += 1;
     }
 
     /// A sync of `fio` during which the writer that commits goes on appending.
@@ -240,26 +310,36 @@ const Run = struct {
     }
 
     /// Writes one outcome of the cut into directory `name`, opens it and checks what is there.
-    /// Returns the number of records.
-    fn check_image(run: *Run, name: []const u8, seed: u64) !usize {
+    /// Without a seed nothing is lost.
+    /// Returns the number of records, or null if the log does not open and need not.
+    fn check_image(run: *Run, name: []const u8, seed: ?u64) !?usize {
         assert(name.len >= 1);
         assert(run.disk.cut_after != null);
-        var prng = std.Random.DefaultPrng.init(seed);
+        var prng = std.Random.DefaultPrng.init(seed orelse 0);
         var dir = try run.log_dir(name);
         defer dir.close(io);
 
         const out = try run.tmp.dir.openDir(io, name, .{});
         defer out.close(io);
 
-        const stale = seed & 1 == 0;
-        try run.disk.survive(io, out, .{ .random = .{
+        const chance: power_cut.Chance = .{
             .source = prng.random(),
-            .stale = stale,
+            .stale = (seed orelse 0) & 1 == 0,
             .only = null,
-        } });
+        };
+        try run.disk.survive(io, out, if (seed == null) .nothing else .{ .random = chance });
         run.stats.holes += @intFromBool(try has_hole(dir));
-        try run.replay(io, dir);
+        run.replay(io, dir) catch |err| switch (err) {
+            error.Corrupted, error.ChecksumMismatch => {
+                if (!run.in_doubt) return err;
+                run.stats.refused += 1;
+                return null;
+            },
+            else => return err,
+        };
         const found = run.replayed;
+        const is_whole = if (dir.access(io, "wal-00000001.log", .{})) |_| true else |_| false;
+        run.stats.reclaimed += @intFromBool(!is_whole);
         try testing.expect(found >= run.acknowledged);
         run.stats.images += 1;
         run.stats.short += @intFromBool(found < run.records.items.len);
@@ -291,9 +371,12 @@ const Run = struct {
         assert(dir.handle >= 0);
         assert(run.acknowledged <= run.records.items.len);
         run.replayed = 0;
+        run.snapshot_rest = 0;
+        const log_options = segment_options(.synced_frames);
+        const start_lsn = try recovery.Recovery.find_start(over, gpa, dir, log_options);
         _ = try recovery.Recovery.replay(over, gpa, dir, .{ .ptr = run, .vtable = &vtable }, .{
-            .from_lsn = 0,
-            .segment_options = segment_options(.synced_frames),
+            .from_lsn = start_lsn orelse 0,
+            .segment_options = log_options,
         });
         assert(run.replayed <= run.records.items.len);
     }
@@ -304,6 +387,10 @@ const Run = struct {
         const run: *Run = @ptrCast(@alignCast(ptr));
         assert(f.lsn >= frame.lsn_first);
         if (f.frame_type == .synced) return;
+        if (f.frame_type == snapshot_type) return run.apply_snapshot(f);
+        // A snapshot without its end is behind everything that it stands for.
+        if (f.frame_type == .checkpoint) return if (run.snapshot_rest > 0) error.Corrupted;
+        run.snapshot_rest = 0;
         const number = run.replayed;
         if (number == run.records.items.len) return error.Corrupted;
         if (f.payload.len != run.records.items[number]) return error.Corrupted;
@@ -311,6 +398,20 @@ const Run = struct {
         fill(expected[0..f.payload.len], number);
         if (!std.mem.eql(u8, expected[0..f.payload.len], f.payload)) return error.Corrupted;
         run.replayed += 1;
+    }
+
+    fn apply_snapshot(run: *Run, f: frame.Frame) recovery.ApplyError!void {
+        assert(f.frame_type == snapshot_type);
+        assert(run.replayed <= run.records.items.len);
+        const covered = std.mem.readInt(u32, f.payload[0..4], .little);
+        const index = std.mem.readInt(u32, f.payload[4..8], .little);
+        const count = std.mem.readInt(u32, f.payload[8..12], .little);
+        if (index > 0 and run.snapshot_rest != count - index) return error.Corrupted;
+        run.snapshot_rest = count - index - 1;
+        const is_start = run.replayed == 0; // Else it is behind the records that it stands for.
+        if (!is_start and covered != run.replayed) return error.Corrupted;
+        if (covered > run.records.items.len) return error.Corrupted;
+        run.replayed = covered;
     }
 };
 
@@ -344,7 +445,10 @@ fn has_hole(dir: Io.Dir) !bool {
     assert(dir.handle >= 0);
     assert(segment.TailRule.every_frame.proves(.record));
     var rd: reader.Reader = undefined;
-    try reader.Reader.open(&rd, io, gpa, dir, segment_options(.every_frame));
+    reader.Reader.open(&rd, io, gpa, dir, segment_options(.every_frame)) catch |err| switch (err) {
+        error.ChecksumMismatch, error.Corrupted => return true,
+        else => return err,
+    };
     defer rd.deinit(io, gpa);
 
     for (0..1 << 20) |_| {
@@ -367,12 +471,7 @@ test "log power: a cut takes no committed record, and the log always opens" {
 
         errdefer std.log.err("seed {d}, round {d}", .{ n, run.base });
         for (0..rounds) |_| try run.round();
-        stats.images += run.stats.images;
-        stats.short += run.stats.short;
-        stats.holes += run.stats.holes;
-        stats.kills += run.stats.kills;
-        stats.overlapped += run.stats.overlapped;
-        stats.segments = @max(stats.segments, run.stats.segments);
+        stats.add(run.stats);
     }
     // The run was no empty one, and the older rule would not have done.
     try testing.expect(stats.short >= stats.images / 10);
@@ -380,4 +479,8 @@ test "log power: a cut takes no committed record, and the log always opens" {
     try testing.expect(stats.kills >= seeds);
     try testing.expect(stats.segments >= 3);
     try testing.expect(stats.overlapped >= seeds);
+    try testing.expect(stats.snapshots >= seeds);
+    try testing.expect(stats.repairs >= seeds / 2);
+    try testing.expect(stats.reclaimed >= stats.images / 4);
+    try testing.expect(stats.refused <= stats.images / 2);
 }

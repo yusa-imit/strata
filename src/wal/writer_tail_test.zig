@@ -153,6 +153,25 @@ test "writer: an Unwritten newest segment is rewritten where the log ends" {
     }
 }
 
+test "writer: an Unwritten newest segment behind one without a frame is not needed" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const second = try rfx.put_segment(tmp.dir, 1, 1, &.{pa});
+    assert(try rfx.put_segment(tmp.dir, 2, second, &.{}) == second);
+    try sfx.put_file(tmp.dir, 3, "", 24);
+    {
+        var w: Writer = undefined;
+        try fx.open_ok(&w, tmp.dir, fx.opts(4, 1 << 20));
+        defer w.deinit(testing.io, testing.allocator);
+
+        try fx.expect_position(&w, 2, header_size, second); // Two at one LSN would be Corrupted.
+        try testing.expectEqual(@as(u32, 2), w.live_count);
+        try testing.expectEqual(second, try fx.append_ok(&w, pb));
+    }
+    try fx.expect_log(tmp.dir, 4, &.{ 1, second }, &.{ pa, pb });
+    try sfx.expect_open_error(error.FileNotFound, tmp.dir, 3);
+}
+
 test "writer: an Unwritten segment 1 is rewritten at LSN 1" {
     for ([_]u64{ 0, 24, 777 }) |zeros| {
         var tmp = testing.tmpDir(.{ .iterate = true });

@@ -22,16 +22,11 @@
 //! not a silent wrong start, but the page file is then unopenable (ADR-0003 open question 6).
 //! `Checkpoint.stage` is the last step that completed, for diagnostics and tests.
 //!
-//! Reclaim follows (`reclaim`): segment `k` is deleted iff it is not the newest and
-//! `(k+1).first_lsn <= C`, ascending, with a directory sync after each deletion (skipped under
-//! `SyncPolicy.none`): nothing orders two unsynced deletions, and a power cut that kept the
-//! later one and lost the earlier one would leave a hole that no log may have. The active
-//! segment is never deleted. `Writer.live_count` is lowered through `Writer.segments_reclaimed`
-//! after each delete, so a failure part-way keeps it true; a failed reclaim leaves a complete
-//! checkpoint, and `reclaim` may be called again. `reclaim` deletes only below `reclaim_lsn`,
-//! the checkpoint whose step 5 returned; after a `run` that failed earlier it is
-//! `NotCheckpointed` (or the previous completed checkpoint), so it can never delete what the
-//! durable `wal_lsn` still needs. After a reopen, `adopt` hands it the checkpoint recovery
+//! Reclaim follows (`reclaim`): the segments wholly below `C` are deleted, see `reclaim.zig`. A
+//! failed reclaim leaves a complete checkpoint, and `reclaim` may be called again. It deletes
+//! only below `reclaim_lsn`, the checkpoint whose step 5 returned; after a `run` that failed
+//! earlier it is `NotCheckpointed` (or the previous completed checkpoint), so it can never delete
+//! what the durable `wal_lsn` still needs. After a reopen, `adopt` hands it the checkpoint recovery
 //! started from, so a reclaim that a crash cut short can be finished.
 //!
 //! Caller contract (asserted or typed): every frame appended before `run` has been applied to
@@ -62,11 +57,10 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const buffer_pool = @import("../cache/buffer_pool.zig");
-const file = @import("../file/file.zig");
-const platform = @import("../file/platform.zig");
 const manager = @import("../page/manager.zig");
 const frame = @import("frame.zig");
 const reader = @import("reader.zig");
+const reclaim_mod = @import("reclaim.zig");
 const segment = @import("segment.zig");
 const writer = @import("writer.zig");
 
@@ -89,8 +83,7 @@ pub const Stage = enum(u8) {
 
 /// `NotCheckpointed`: no checkpoint of this value has completed its fifth step, so no segment
 /// may be deleted yet (the durable `wal_lsn` may still name an older start).
-pub const ReclaimError = segment.OpenError || Io.Dir.DeleteFileError || file.SyncError ||
-    error{NotCheckpointed};
+pub const ReclaimError = reclaim_mod.Error || error{NotCheckpointed};
 /// `Corrupted`: the page file's `wal_lsn` is not below the log's next LSN. `PagesAheadOfLog`:
 /// a dirty page has an lsn above the log's last frame; checked before anything is appended, and
 /// again after `flushAll` (a dirty page left is one the gate held back).
@@ -110,7 +103,6 @@ pub const Result = struct {
 /// many: the bound of the seek in `redo_start`.
 const frames_per_segment_max: u64 =
     @divFloor(segment.segment_bytes_limit, frame.frame_header_size) + 1;
-const payload_size: u32 = 8;
 
 pub const Checkpoint = struct {
     log: *Writer,
@@ -123,8 +115,7 @@ pub const Checkpoint = struct {
     /// `redo_lsn` of the last checkpoint whose step 5 returned, or 0: the only LSN `reclaim`
     /// may delete below. Set once the new `wal_lsn` is durable, never earlier.
     reclaim_lsn: Lsn,
-    /// A segment was deleted and the directory not yet synced.
-    dir_dirty: bool,
+    segments: reclaim_mod.Reclaim,
 
     /// Binds the three collaborators; no I/O, nothing allocated. The pool must be over `pages`.
     pub fn init(target: *Checkpoint, log: *Writer, pool: *BufferPool, pages: *PageManager) void {
@@ -137,7 +128,7 @@ pub const Checkpoint = struct {
             .stage = .idle,
             .redo_lsn = 0,
             .reclaim_lsn = 0,
-            .dir_dirty = false,
+            .segments = .init(log),
         };
         target.check_invariants();
     }
@@ -168,8 +159,7 @@ pub const Checkpoint = struct {
         try self.log.settle(io); // The payload has the LSN of its own frame.
         const lsn_c = self.log.next_lsn;
 
-        var payload: [payload_size]u8 = undefined;
-        std.mem.writeInt(u64, &payload, lsn_c, .little);
+        const payload = frame.checkpoint_payload(lsn_c);
         const appended = try self.log.append(io, .checkpoint, &payload);
         assert(appended == lsn_c);
         try self.log.commit(io, lsn_c);
@@ -207,50 +197,9 @@ pub const Checkpoint = struct {
         self.check_invariants();
         if (self.reclaim_lsn == 0) return error.NotCheckpointed;
         assert(self.reclaim_lsn <= self.redo_lsn);
-        const log = self.log;
-        var deleted: u32 = 0;
-        for (0..log.live_count) |_| { // Each pass deletes one of at most `live_count - 1`.
-            if (log.live_count == 1) break; // Only the active segment is left.
-            const index = log.oldest_index();
-            if (try self.first_lsn_of(io, index + 1) > self.reclaim_lsn) break;
-            try delete_segment(io, log.dir, index);
-            log.segments_reclaimed(1);
-            self.dir_dirty = true;
-            deleted += 1;
-            try self.sync_names(io);
-        }
-        try self.sync_names(io); // A deletion an earlier call could not sync.
+        const deleted = try self.segments.below(io, self.reclaim_lsn);
         self.stage = .reclaimed;
-        assert(log.live_count >= 1);
         return deleted;
-    }
-
-    /// Makes a deletion durable, unless none is pending or the policy is `.none`.
-    fn sync_names(self: *Checkpoint, io: Io) file.SyncError!void {
-        assert(self.reclaim_lsn != 0);
-        assert(self.log.live_count >= 1);
-        if (self.dir_dirty and self.log.options.sync_policy != .none) {
-            try platform.sync_dir(io, self.log.dir);
-        }
-        self.dir_dirty = false;
-    }
-
-    /// The first LSN of live segment `index`: from the writer for the current one (which it
-    /// holds locked), from its header otherwise.
-    fn first_lsn_of(self: *Checkpoint, io: Io, index: u32) ReclaimError!Lsn {
-        assert(index >= 1);
-        assert(index <= self.log.current.index);
-        if (index == self.log.current.index) return self.log.current.first_lsn;
-        const seg_options: segment.Options = .{
-            .segments_max = self.log.options.segments_max,
-            .sync_policy = self.log.options.sync_policy,
-            .tail_rule = self.log.options.tail_rule,
-        };
-        const seg = try segment.Segment.open(io, self.log.dir, index, seg_options);
-        defer seg.close(io);
-
-        assert(seg.index == index);
-        return seg.first_lsn;
     }
 
     /// Asserts internal consistency: the stage, the checkpoint LSN and the writer agree.
@@ -260,17 +209,10 @@ pub const Checkpoint = struct {
         assert(self.redo_lsn <= self.log.last_lsn);
         assert(self.reclaim_lsn <= self.redo_lsn);
         if (self.stage != .idle) assert(self.redo_lsn >= frame.lsn_first);
-        if (self.dir_dirty) assert(self.reclaim_lsn != 0);
+        assert(self.segments.log == self.log);
+        if (self.segments.dir_dirty) assert(self.reclaim_lsn != 0);
     }
 };
-
-fn delete_segment(io: Io, dir: Io.Dir, index: u32) Io.Dir.DeleteFileError!void {
-    assert(index >= 1);
-    assert(index < segment.segment_index_max);
-    var name: [segment.name_size]u8 = @splat(0);
-    segment.format_name(index, &name);
-    try dir.deleteFile(io, &name);
-}
 
 /// Where `Recovery.replay` should start, from the page file's `wal_lsn`; see the file header.
 /// `dir` is opened with iteration; `options` are the log's segment options. Returns 0 for
@@ -306,10 +248,8 @@ pub fn redo_start(
         if (got.lsn < wal_lsn) continue;
         if (got.lsn != wal_lsn) return error.Corrupted; // Inside a frame, or reclaimed.
         if (got.frame_type != .checkpoint) return error.Corrupted;
-        assert(got.payload.len == payload_size); // `frame.decode` checked the payload.
-        const redo_lsn = std.mem.readInt(u64, got.payload[0..payload_size], .little);
-        assert(redo_lsn >= frame.lsn_first);
-        assert(redo_lsn <= got.lsn);
+        const redo_lsn = frame.checkpoint_redo_lsn(got.payload);
+        assert(redo_lsn <= got.lsn); // `frame.decode` checked the payload.
         return redo_lsn;
     } else return error.Corrupted; // Unreachable for a sane log: the bound exceeds its frames.
 }
