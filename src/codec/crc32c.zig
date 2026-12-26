@@ -9,8 +9,9 @@
 //!
 //! Invariants: `checksum(b)` equals `std.hash.crc.@"CRC-32/ISCSI".hash(b)`; the software and
 //! hardware paths agree for every input; `Hasher` fed any split of `b` yields `checksum(b)`.
-//! Sketch: software is one table lookup per byte (1 KiB table, 16 cache lines); hardware folds
-//! 8 bytes per instruction, latency-bound (~3 cycles each) by the serial dependency chain.
+//! Sketch: software takes 8 bytes per step with 8 table lookups that do not wait for each other
+//! ("slicing-by-8", 8 KiB of tables), and the last few one by one; hardware folds 8 bytes per
+//! instruction, latency-bound (~3 cycles each) by the serial dependency chain.
 //! No allocation, no `io`, no errors: every byte string has a checksum.
 //! Ownership: the caller owns every buffer; nothing is retained.
 
@@ -38,7 +39,8 @@ const polynomial_reflected: u32 = 0x82F63B78;
 /// Register value before the first byte; `Hasher.final` inverts it, so empty input checksums 0.
 const state_initial: u32 = 0xFFFF_FFFF;
 
-const table: [256]u32 = table_build();
+/// `tables[n][b]` is what byte `b` with `n` zero bytes after it does to a register of zero.
+const tables: [8][256]u32 = tables_build();
 
 /// Checksum of `bytes` using the fastest path this target supports. Never fails.
 pub fn checksum(bytes: []const u8) u32 {
@@ -88,19 +90,24 @@ pub const Hasher = struct {
     }
 };
 
-fn table_build() [256]u32 {
-    @setEvalBranchQuota(10_000);
-    var result: [256]u32 = @splat(0);
-    for (&result, 0..) |*entry, index| {
+fn tables_build() [8][256]u32 {
+    @setEvalBranchQuota(20_000);
+    var result: [8][256]u32 = @splat(@splat(0));
+    for (&result[0], 0..) |*entry, index| {
         var crc: u32 = @intCast(index);
         for (0..8) |_| {
             crc = if (crc & 1 == 1) (crc >> 1) ^ polynomial_reflected else crc >> 1;
         }
         entry.* = crc;
     }
-    comptime assert(result.len == 256);
-    assert(result[0] == 0);
-    assert(result[1] == 0xF26B8303); // Known first-order entry of the Castagnoli table.
+    for (1..result.len) |zeros| {
+        for (&result[zeros], result[zeros - 1]) |*entry, shorter| {
+            entry.* = result[0][@as(u8, @truncate(shorter))] ^ (shorter >> 8);
+        }
+    }
+    for (result) |table| assert(table[0] == 0); // Zeros leave a register of zero alone.
+    assert(result[0][0x80] == polynomial_reflected); // Its one bit gets there with the last shift.
+    assert(result[0][1] == 0xF26B8303); // Known first-order entry of the Castagnoli table.
     return result;
 }
 
@@ -109,20 +116,30 @@ fn update_raw(comptime path: Path, state: u32, bytes: []const u8) u32 {
     if (path == .hardware) comptime assert(hardware_available);
     var crc = state;
     var rest = bytes;
-    if (path == .hardware) {
-        while (rest.len >= 8) {
-            crc = instruction(u64, crc, std.mem.readInt(u64, rest[0..8], .little));
-            rest = rest[8..];
-        }
-        assert(rest.len < 8);
+    while (rest.len >= 8) {
+        const value = std.mem.readInt(u64, rest[0..8], .little);
+        crc = if (path == .hardware) instruction(u64, crc, value) else look_up(crc, value);
+        rest = rest[8..];
     }
+    assert(rest.len < 8);
     for (rest) |byte| {
         crc = if (path == .hardware)
             instruction(u8, crc, byte)
         else
-            table[@as(u8, @truncate(crc)) ^ byte] ^ (crc >> 8);
+            tables[0][@as(u8, @truncate(crc)) ^ byte] ^ (crc >> 8);
     }
     return crc;
+}
+
+/// Folds 8 bytes into `crc` with the tables: a register is linear in its input, so each byte can
+/// be looked up on its own.
+fn look_up(crc: u32, value: u64) u32 {
+    comptime assert(tables.len == @sizeOf(u64));
+    const bytes: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, value ^ crc));
+    var result: u32 = 0;
+    inline for (bytes, 0..) |byte, index| result ^= tables[tables.len - 1 - index][byte];
+    if (value == crc) assert(result == 0); // Input that equals the register cancels it.
+    return result;
 }
 
 /// One CRC32C instruction folding `value` (`u64` or `u8`) into `crc`. Hardware targets only.
@@ -185,13 +202,15 @@ test "crc32c: check value and empty input" {
     try std.testing.expectEqual(@as(u32, 0xC1D04330), checksum("a"));
 }
 
-test "crc32c: software path matches std reference for lengths 0..256" {
+test "crc32c: software path matches std reference for lengths 0..256 at every alignment" {
     var prng = std.Random.DefaultPrng.init(0xC4C32C01);
-    var buffer: [256]u8 = undefined;
+    var buffer: [264]u8 = undefined;
     prng.random().bytes(&buffer);
-    for (0..buffer.len + 1) |length| {
-        const slice = buffer[0..length];
-        try std.testing.expectEqual(reference.hash(slice), checksum_path(.software, slice));
+    for (0..8) |offset| {
+        for (0..257) |length| {
+            const slice = buffer[offset..][0..length];
+            try std.testing.expectEqual(reference.hash(slice), checksum_path(.software, slice));
+        }
     }
 }
 

@@ -289,6 +289,11 @@ const Overlap = struct {
                 return self.failure.store(true, .release);
             };
             self.appended.store(lsn, .release);
+            // On a slow disk a segment is full before a sync that others began has ended. After
+            // this one there is still room in it, for the note of how far the log is synced.
+            if (i % 100 == 0) self.w.commit(testing.io, lsn) catch {
+                return self.failure.store(true, .release);
+            };
         }
     }
 
