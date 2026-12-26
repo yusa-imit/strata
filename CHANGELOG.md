@@ -65,6 +65,8 @@ All notable changes to this project are documented in this file. The format foll
   and directory entries are not modeled.
 
 ### Changed
+- The software path of `codec.crc32c` takes eight bytes per step, which is five times as fast: about
+  2 GB/s in place of 0.4. It is what a build for a baseline CPU runs. The values are the same.
 - A `Writer` whose write failed is no longer latched: the next `append` takes the same place, also
   after a rotation that failed, so a log goes on when a full disk has room again. The file that
   rotation has begun is deleted first: left there, it said that the old segment was synced to its
