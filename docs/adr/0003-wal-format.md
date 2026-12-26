@@ -149,7 +149,8 @@ All comparisons work unchanged with byte LSNs:
 | 3 | `checkpoint` | `redo_lsn: u64`; `len == 8`; `1 ≤ redo_lsn ≤ frame.lsn` |
 | 4 | `commit` | the last frame of a group (ADR-0005 §8) |
 | 5 | `synced` | `durable_lsn: u64`; `len == 8`; `1 ≤ durable_lsn < frame.lsn` |
-| 6–15 | wal layer | reserved |
+| 6 | `part` | `record_type: u8`, `total: u64`, `offset: u64`, then `n = len − 17` bytes of a record; `1 ≤ n < total < 2^63`, `offset + n ≤ total`; `record_type` is 1 or 128–255 |
+| 7–15 | wal layer | reserved |
 | 16–127 | strata | reserved (B+Tree and LSM logical records) |
 | 128–255 | consumer | opaque, same rules as `record`; saves a tag byte per multiplexed record |
 
@@ -168,7 +169,19 @@ checkpoint: pages are flushed after the frame). The field allows a later fuzzy c
 **`synced`** says that the frame at `durable_lsn`, and every one before it, was durable when this
 frame was written. Writers use it under one tail rule only (§8). Redo ignores it.
 
-No `padding` type is defined: frames are unaligned and v1 does not recycle segments. Values 6–15
+**`part`** holds some of a record that is longer than one frame can be: the bytes from `offset` on
+of a record of `record_type` with `total` bytes. The parts of a record follow each other in order,
+the first at offset 0, and nothing but `synced` frames stands between them. The record is there
+once its last part is.
+- A writer that failed or was killed in the middle leaves parts without an end. No commit was
+  told to cover that record, so a reader drops them when any other frame but `synced`, or a part at
+  offset 0, follows them, and at the end of the log.
+- Any other part that does not continue the one before is `Corrupted`. The checks of §8 have found
+  every missing frame before that, so this is a writer's bug.
+- A record that fits a frame is a plain frame. How many bytes go into each part is the writer's
+  choice, so that a test can make them small.
+
+No `padding` type is defined: frames are unaligned and v1 does not recycle segments. Values 7–15
 keep it possible.
 
 ### 7. Frame decode order (`wal/frame.zig`, pure)
