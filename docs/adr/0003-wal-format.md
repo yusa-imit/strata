@@ -303,6 +303,17 @@ is none, as nothing is known to be on the disk.
 kernel may already have dropped the dirty pages (fsyncgate). The writer latches the error until
 it is reopened through recovery.
 
+**Failed write.** Any other error leaves the writer as it was: a write that failed has moved
+nothing, and the next frame goes to the same place. Part of the failed frame may stay behind the
+end of the log until then. It is not intact, so it reads as a torn tail. A rotation that fails
+after the old segment was synced leaves that one current, and a later one replaces the file it has
+left. So a log whose disk was full goes on when there is room again. `InputOutput` from the
+creation of a segment counts as a failed sync.
+
+**Appending during a sync.** `commit` may overlap an `append`. The leader notes the last frame
+before its sync and claims no other, though a later one may have got through too. Rotation takes
+the leadership itself, so it never closes a file that is being synced.
+
 **SyncPolicy.** `SyncPolicy` is the caller's choice, made once per log as `Options.sync_policy`
 at `init`. Each segment `File` carries it as data. It is deliberately not a per-`commit`
 argument: one `durable_lsn` must mean one thing. Under `.none`, "durable" means "handed to the
@@ -466,8 +477,8 @@ a partial non-zero header is `RecoveryRequired`. Frames read back may never have
 `init` of a non-empty log syncs the newest segment and the directory once (not under `.none`)
 before `durable_lsn` becomes the last LSN read; a failing sync fails `init`. `append` returns
 `PayloadTooLarge`, `InvalidFrame`, `LsnExhausted` (a frame may not end at `2^63`), `SegmentLimit`
-or `SegmentIndexExhausted` without side effects, and latches the writer (`Failed`) on any I/O
-error after validation, as section 9 requires for a failed sync. A non-newest
+or `SegmentIndexExhausted` without side effects; a failed sync latches the writer (`Failed`), as
+section 9 requires, and any other I/O error leaves it as it was. A non-newest
 segment whose header `first_lsn` does not grow, or lies beyond the previous file's bytes, is
 `Corrupted` at `open`; the exact `first_lsn == end LSN of the previous frames` rule is checked
 when `next` crosses the boundary, because a zero tail hides the end until then.

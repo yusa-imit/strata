@@ -1,9 +1,9 @@
 //! Contract tests for `Writer.commit` (ADR-0003 section 9, plan 004 item 6): the single
 //! committer, a commit of an already durable LSN, eight concurrent committers sharing syncs, a
-//! failed leader sync reaching its whole batch, the byte threshold skipping the window, and no
-//! allocation after `init`. Concurrent tests assert order-free facts only (`durable_lsn >= upto`,
-//! fewer syncs than commits): `std.testing.io` may run the tasks one after another or in
-//! parallel. Shared helpers are in `writer_fixtures.zig`.
+//! failed leader sync reaching its whole batch, the byte threshold skipping the window, no
+//! allocation after `init`, and commits while another task appends. Concurrent tests assert
+//! order-free facts only (`durable_lsn >= upto`, fewer syncs than commits): `std.testing.io` may
+//! run the tasks one after another or in parallel. Shared helpers are in `writer_fixtures.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -12,6 +12,7 @@ const Io = std.Io;
 const fault_io = @import("../testing/fault_io.zig");
 const frame = @import("frame.zig");
 const fx = @import("writer_fixtures.zig");
+const reader = @import("reader.zig");
 
 const group_commit = @import("group_commit.zig");
 const writer_mod = @import("writer.zig");
@@ -265,4 +266,88 @@ test "group: an abandoned leader hands leadership to the next committer" {
     try testing.expectEqual(group_commit.Turn.leader, try fixture.enter(10));
     fixture.finish(.{ .synced = 10 });
     try testing.expectEqual(@as(Lsn, 10), fixture.durable_lsn);
+}
+
+/// Tasks that commit while one task appends; see the test below.
+const Overlap = struct {
+    w: *Writer,
+    /// LSN of the last frame whose `append` has returned.
+    appended: std.atomic.Value(Lsn) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+    failure: std.atomic.Value(bool) = .init(false),
+    commits: std.atomic.Value(u32) = .init(0),
+
+    const records: u32 = 3000;
+
+    fn append_all(self: *Overlap) void {
+        defer self.done.store(true, .release);
+        assert(self.w.last_lsn == 0);
+        assert(!self.failure.raw);
+        for (0..records) |i| {
+            const payload = fx.payload_of(i, i % 200);
+            const lsn = self.w.append(testing.io, .record, payload) catch {
+                return self.failure.store(true, .release);
+            };
+            self.appended.store(lsn, .release);
+        }
+    }
+
+    fn commit_all(self: *Overlap) void {
+        assert(records >= 1);
+        for (0..1 << 24) |_| {
+            const last = self.done.load(.acquire);
+            const upto = self.appended.load(.acquire);
+            self.w.commit(testing.io, upto) catch return self.failure.store(true, .release);
+            if (self.w.durable() < upto) return self.failure.store(true, .release);
+            _ = self.commits.fetchAdd(1, .monotonic);
+            if (last) return;
+        }
+        assert(self.done.load(.acquire)); // The appender ends long before.
+    }
+};
+
+test "commit: any number of tasks commit while one appends and rotates" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var options = fx.options(1024, 4000, .fsync);
+    options.tail_rule = .synced_frames;
+    var w: Writer = undefined;
+    try fx.open_ok(&w, tmp.dir, options);
+    var overlap: Overlap = .{ .w = &w };
+    {
+        defer w.deinit(testing.io, testing.allocator);
+        var group: Io.Group = .init;
+        for (0..4) |_| {
+            group.concurrent(testing.io, Overlap.commit_all, .{&overlap}) catch {
+                group.async(testing.io, Overlap.commit_all, .{&overlap}); // Without threads.
+            };
+        }
+        overlap.append_all();
+        try group.await(testing.io);
+        try testing.expect(!overlap.failure.raw);
+        try testing.expect(w.durable_lsn >= overlap.appended.raw);
+        w.check_invariants();
+        try testing.expect(w.live_count >= 50);
+        try testing.expect(overlap.commits.raw >= 4);
+    }
+    var rd: reader.Reader = undefined;
+    try reader.Reader.open(&rd, testing.io, testing.allocator, tmp.dir, .{
+        .segments_max = 1024,
+        .sync_policy = .none,
+        .tail_rule = .synced_frames,
+    });
+    defer rd.deinit(testing.io, testing.allocator);
+    var found: usize = 0;
+    var synced: u32 = 0;
+    for (0..2 * Overlap.records) |_| {
+        const f = (try rd.next(testing.io)) orelse break;
+        if (f.frame_type == .synced) {
+            synced += 1;
+            continue;
+        }
+        try testing.expectEqualSlices(u8, fx.payload_of(found, found % 200), f.payload);
+        found += 1;
+    }
+    try testing.expectEqual(@as(usize, Overlap.records), found);
+    try testing.expect(synced >= 1);
 }

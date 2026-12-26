@@ -7,11 +7,15 @@
 //! committer is a caller thread or task of its own.
 //!
 //! State (`Group`) is guarded by `mutex`. The writer's `durable_lsn` and `failed` are only
-//! written while it is held, by the leader after its sync. The file sync itself runs outside the
-//! mutex so followers can still enter and wait. Cancelation: a follower returns `Canceled` from
-//! the wait without disturbing the batch; a leader canceled in its window hands leadership back
-//! (`leader_active` cleared, followers woken, one of them leads) and syncs nothing. Cleanup after
-//! the sync uses uncancelable locking: the batch must hear about the result.
+//! written by the leader after its sync, or by whoever `hold`s the leadership. The file sync
+//! itself runs outside the mutex, so followers can still enter and wait. `append` may run at the
+//! same time and reads both without the mutex, so they are only touched atomically. Before
+//! `append` leaves a segment it takes the leadership with `hold`, so no leader syncs a file that
+//! is being closed.
+//! Cancelation: a follower returns `Canceled` from the wait without disturbing the batch; a
+//! leader canceled in its window hands leadership back (`leader_active` cleared, followers woken,
+//! one of them leads) and syncs nothing. Cleanup after the sync uses uncancelable locking: the
+//! batch must hear about the result.
 //! Failure: a failed leader sync stores its error in `batch_error` and latches the writer;
 //! followers that were waiting get that error, later committers get `error.Failed`.
 //! Allocation: none; the struct is plain data built at `Writer.init`.
@@ -22,7 +26,7 @@ const Io = std.Io;
 const file = @import("../file/file.zig");
 const frame = @import("frame.zig");
 
-/// Counters, updated under the group mutex (or by the single caller of `Writer.sync`).
+/// Counters: `commits` is updated under the group mutex, `syncs` by whoever has the leadership.
 pub const Stats = struct {
     /// File syncs of the current segment issued by `commit` leaders and by `Writer.sync`.
     syncs: u64 = 0,
@@ -61,15 +65,13 @@ pub const Group = struct {
         try g.mutex.lock(io);
         defer g.mutex.unlock(io);
 
-        assert(!g.leader_active or g.batch_error == null);
-
         var waited = false;
         for (0..rounds_max) |_| {
-            if (durable_lsn.* >= upto) {
+            if (@atomicLoad(frame.Lsn, durable_lsn, .acquire) >= upto) {
                 stats.commits += 1;
                 return .done;
             }
-            if (failed.*) {
+            if (@atomicLoad(bool, failed, .acquire)) {
                 if (waited) return g.batch_error orelse error.Failed;
                 return error.Failed;
             }
@@ -83,6 +85,30 @@ pub const Group = struct {
         // See `rounds_max`: a waiter is resolved long before the bound; if it is ever reached
         // the batch made no progress, which is a failure of this commit, not a hang.
         return error.Failed;
+    }
+
+    /// Waits until no leader is at work and keeps every other one out until `release`, so that the
+    /// caller may sync, close or replace the file. Only for the one who appends: no frame is added
+    /// meanwhile, so few leaders can go first.
+    pub fn hold(g: *Group, io: Io) Io.Cancelable!void {
+        assert(rounds_max > 0);
+        try g.mutex.lock(io);
+        defer g.mutex.unlock(io);
+
+        while (g.leader_active) try g.cond.wait(io, &g.mutex);
+        g.leader_active = true;
+        assert(g.leader_active);
+    }
+
+    /// Ends a `hold` and wakes everyone, to look again at `durable_lsn` and `failed`.
+    pub fn release(g: *Group, io: Io) void {
+        g.mutex.lockUncancelable(io);
+        defer g.mutex.unlock(io);
+
+        assert(g.leader_active);
+        g.leader_active = false;
+        g.cond.broadcast(io);
+        assert(!g.leader_active);
     }
 
     /// The leader's result: `target` is durable (`null`), or its sync failed with `err`, or it was
@@ -104,13 +130,13 @@ pub const Group = struct {
                 assert(target >= durable_lsn.*);
                 stats.syncs += 1;
                 stats.commits += 1;
-                durable_lsn.* = target;
+                @atomicStore(frame.Lsn, durable_lsn, target, .release);
             },
             .failed => |err| {
                 assert(!failed.*);
                 stats.syncs += 1;
                 g.batch_error = err;
-                failed.* = true;
+                @atomicStore(bool, failed, true, .release);
             },
             .abandoned => {},
         }

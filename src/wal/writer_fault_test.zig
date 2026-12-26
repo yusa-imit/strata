@@ -1,6 +1,6 @@
 //! Contract tests for `Writer` under faults (ADR-0003 sections 5 and 9): a failing sync never
-//! advances `durable_lsn` and latches the writer, failed and short writes, a fault at each of the
-//! three syncs of a rotation, no allocation after `init`, and the end of the LSN space. The
+//! advances `durable_lsn` and latches the writer, failed and short writes, which do not, a fault
+//! at each step of a rotation, no allocation after `init`, and the end of the LSN space. The
 //! writer's own `init` runs on `std.testing.io` unless the test is about `init` itself (the sync
 //! of a reopened tail); only the calls under test go through the `FaultIo`. Behaviour is in
 //! `writer_test.zig`; shared helpers are in `writer_fixtures.zig`.
@@ -13,6 +13,7 @@ const frame = @import("frame.zig");
 const fx = @import("writer_fixtures.zig");
 const rfx = @import("reader_fixtures.zig");
 const sfx = @import("segment_fixtures.zig");
+const truncate = @import("truncate.zig");
 
 const Writer = fx.Writer;
 const Lsn = fx.Lsn;
@@ -111,7 +112,7 @@ test "writer: init of a non-empty log syncs its tail and its names before it cal
     try testing.expectEqual(@as(Lsn, 1), quiet.durable_lsn);
 }
 
-test "writer: a failed or canceled write latches without moving the position" {
+test "writer: after a failed or canceled write the next append takes its place" {
     const cases = [_]struct { fault: fault_io.Fault, want: anyerror }{
         .{ .fault = .canceled, .want = error.Canceled },
         .{ .fault = .zero, .want = error.NoSpaceLeft },
@@ -130,12 +131,74 @@ test "writer: a failed or canceled write latches without moving the position" {
             try testing.expectError(case.want, w.append(io, .record, pa));
             w.check_invariants();
             try fx.expect_position(&w, 1, header_size, 1);
-            try testing.expectError(error.Failed, w.append(testing.io, .record, pa));
-            try testing.expectError(error.Failed, w.sync(testing.io));
-            try testing.expectEqual(@as(Lsn, 0), w.durable_lsn);
+            try w.sync(testing.io); // Nothing is pending.
+            try testing.expectEqual(@as(Lsn, 1), try fx.append_ok(&w, pb));
         }
-        try fx.expect_log(tmp.dir, 4, &.{}, &.{}); // Nothing reached the file.
+        try fx.expect_log(tmp.dir, 4, &.{1}, &.{pb});
     }
+}
+
+test "writer: what a failed write has left behind the end is a torn tail, or written over" {
+    for ([_]bool{ false, true }) |goes_on| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var fio: fault_io.FaultIo = undefined;
+        fault_io.FaultIo.init(&fio, testing.io, write_plan(.zero));
+        {
+            var w: Writer = undefined;
+            try fx.open_ok(&w, tmp.dir, fx.opts(4, 1 << 20));
+            defer w.deinit(testing.io, testing.allocator);
+
+            try testing.expectEqual(@as(Lsn, 1), try fx.append_ok(&w, pa));
+            const long = fx.payload_of(3, 100);
+            try testing.expectError(error.NoSpaceLeft, w.append(fio.io(), .record, long));
+            // The disk took some of the frame before it was full.
+            var image: [117]u8 = undefined;
+            const used = frame.encode(&image, w.next_lsn, .record, long);
+            assert(used == image.len);
+            try w.current.append(testing.io, image[0..90], w.offset);
+            if (goes_on) try testing.expectEqual(@as(Lsn, 23), try fx.append_ok(&w, pb));
+        }
+        var refused: Writer = undefined;
+        const options = fx.opts(4, 1 << 20);
+        const got = Writer.init(&refused, testing.io, testing.allocator, tmp.dir, options);
+        try testing.expectError(error.RecoveryRequired, got);
+        const last: Lsn = if (goes_on) 23 else 1;
+        const seg_options = rfx.opts(4);
+        try truncate.truncate_after(testing.io, testing.allocator, tmp.dir, last, seg_options);
+        const lsns = [_]Lsn{ 1, 23 };
+        const count: usize = if (goes_on) 2 else 1;
+        try fx.expect_log(tmp.dir, 4, lsns[0..count], ([_][]const u8{ pa, pb })[0..count]);
+    }
+}
+
+test "writer: a disk that is full in a rotation leaves the old segment current" {
+    const room: u64 = header_size + 117;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fio: fault_io.FaultIo = undefined;
+    fault_io.FaultIo.init(&fio, testing.io, write_plan(.zero));
+    {
+        var w: Writer = undefined;
+        try fx.open_ok(&w, tmp.dir, fx.options(4, room, .fsync));
+        defer w.deinit(testing.io, testing.allocator);
+
+        const first = try fx.append_ok(&w, fx.payload_of(0, 100));
+        for (0..2) |_| { // The second time the file of the first one is in the way.
+            const refused = w.append(fio.io(), .record, fx.payload_of(1, 100));
+            try testing.expectError(error.NoSpaceLeft, refused);
+            w.check_invariants();
+            try fx.expect_position(&w, 1, room, 118);
+            try sfx.expect_open_error(error.Unwritten, tmp.dir, 2);
+            try testing.expectEqual(first, w.durable_lsn); // Synced before it was left.
+            try w.commit(testing.io, first);
+        }
+        try testing.expectEqual(@as(Lsn, 118), try fx.append_ok(&w, fx.payload_of(1, 100)));
+        try fx.expect_position(&w, 2, room, 235);
+        try testing.expectEqual(@as(u32, 2), w.live_count);
+    }
+    const payloads = [_][]const u8{ fx.payload_of(0, 100), fx.payload_of(1, 100) };
+    try fx.expect_log(tmp.dir, 4, &.{ 1, 118 }, &payloads);
 }
 
 test "writer: short writes still land whole frames" {
