@@ -12,6 +12,10 @@
 //! checkpoint with `wal_lsn` update and segment reclaim; `redo_start`: the replay start derived
 //! from `wal_lsn`).
 //!
+//! A log may also stand alone, without a page file: `Writer` with `TailRule.synced_frames`,
+//! `wal/reclaim.zig` (`Reclaim`: a checkpoint that names its start in the log itself, and the
+//! deletion of the segments before it) and `Recovery.find_start`.
+//!
 //! Status: landed (plan 004, WAL format v1 per `docs/adr/0003-wal-format.md`). Group commit
 //! is `Writer.commit`; its machinery lives in `wal/group_commit.zig`, which is internal.
 
@@ -32,6 +36,8 @@ pub const commit_scan = @import("wal/commit_scan.zig");
 pub const CommitScan = commit_scan.CommitScan;
 pub const redo = @import("wal/redo.zig");
 pub const PageRedo = redo.PageRedo;
+pub const reclaim = @import("wal/reclaim.zig");
+pub const Reclaim = reclaim.Reclaim;
 pub const checkpoint = @import("wal/checkpoint.zig");
 pub const Checkpoint = checkpoint.Checkpoint;
 

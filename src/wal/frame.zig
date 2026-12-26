@@ -211,6 +211,25 @@ pub fn synced_lsn(payload: []const u8) Lsn {
     return durable_lsn;
 }
 
+/// The 8-byte payload of a `checkpoint` frame: `redo_lsn`, where a replay starts, which `encode`
+/// requires to be at most the LSN of the frame it goes into.
+pub fn checkpoint_payload(redo_lsn: Lsn) [checkpoint_payload_size]u8 {
+    assert(redo_lsn >= lsn_first);
+    assert(redo_lsn < lsn_limit);
+    var bytes: [checkpoint_payload_size]u8 = undefined;
+    put(u64, &bytes, 0, redo_lsn);
+    return bytes;
+}
+
+/// The `redo_lsn` of a decoded `checkpoint` frame's payload. Precondition: the payload came from
+/// a decoded `checkpoint` frame (exactly 8 bytes).
+pub fn checkpoint_redo_lsn(payload: []const u8) Lsn {
+    assert(payload.len == checkpoint_payload_size);
+    const redo_lsn = get(u64, payload, 0);
+    assert(redo_lsn >= lsn_first);
+    return redo_lsn;
+}
+
 /// The 8-byte payload of a `commit` frame (ADR-0005 section 8): the group's `first_lsn`, which
 /// `encode` requires to lie in `[lsn_first, lsn)` of the frame it goes into.
 pub fn commit_payload(first_lsn: Lsn) [commit_payload_size]u8 {

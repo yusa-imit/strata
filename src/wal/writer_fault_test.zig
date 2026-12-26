@@ -112,6 +112,21 @@ test "writer: init of a non-empty log syncs its tail and its names before it cal
     try testing.expectEqual(@as(Lsn, 1), quiet.durable_lsn);
 }
 
+test "writer: init syncs a segment that it finds without frames, for its header" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    _ = try rfx.put_segment(tmp.dir, 1, 1, &.{}); // Its writer was killed before the sync.
+    var counting: fault_io.FaultIo = undefined;
+    fault_io.FaultIo.init(&counting, testing.io, sync_plan(null));
+    var w: Writer = undefined;
+    const options = fx.options(4, 1 << 20, .fsync);
+    try Writer.init(&w, counting.io(), testing.allocator, tmp.dir, options);
+    defer w.deinit(testing.io, testing.allocator);
+
+    try testing.expectEqual(@as(u32, 2), counting.sync_calls); // The segment, the directory.
+    try testing.expectEqual(@as(Lsn, 0), w.durable_lsn);
+}
+
 test "writer: after a failed or canceled write the next append takes its place" {
     const cases = [_]struct { fault: fault_io.Fault, want: anyerror }{
         .{ .fault = .canceled, .want = error.Canceled },

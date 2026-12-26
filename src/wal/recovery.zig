@@ -24,7 +24,8 @@
 //! `Writer` opens it, and the segment lock is the backstop. Damage before `from_lsn` is found
 //! too (those frames are read), so it blocks recovery. Not here: validating the checkpoint
 //! frame at the page file's `wal_lsn` and deriving `redo_lsn` from it belong to the caller
-//! (plan 004, item 10); `replay` takes the resulting `from_lsn`.
+//! (plan 004, item 10); `replay` takes the resulting `from_lsn`. A log without a page file names
+//! its start itself (`reclaim.zig`), and `find_start` reads it.
 //!
 //! Allocation: the reader's buffers, from `gpa`, freed before `replay` returns. No recursion;
 //! the frame loop is bounded by `frames_max`. `io` is passed per call, and on to `Apply`.
@@ -88,6 +89,38 @@ const Outcome = struct { last_lsn: Lsn, torn: ?Torn, header_index: u32 };
 
 pub const Recovery = struct {
     pub const truncate_after = truncate.truncate_after;
+
+    /// Where a replay of a log without pages starts: the `redo_lsn` of its last `checkpoint`
+    /// frame, or null if it has none, which is also so for an empty log. Reads the whole log once
+    /// and changes nothing; a torn tail is where it ends. Errors as for `replay`.
+    pub fn find_start(
+        io: Io,
+        gpa: Allocator,
+        dir: Io.Dir,
+        options: segment.Options,
+    ) ReplayError!?Lsn {
+        assert(options.segments_max >= 1);
+        assert(dir.handle >= 0);
+        var rd: reader.Reader = undefined;
+        try reader.Reader.open(&rd, io, gpa, dir, options);
+        defer rd.deinit(io, gpa);
+
+        var start_lsn: ?Lsn = null;
+        const frames_max = @as(u64, options.segments_max) * frames_per_segment_max;
+        for (0..frames_max) |_| {
+            const found = rd.next(io) catch |err| switch (err) {
+                error.TornWrite => break,
+                else => |other| return other, // Deliberate: every other error is the caller's.
+            };
+            const got = found orelse break;
+            if (got.frame_type == .checkpoint) start_lsn = frame.checkpoint_redo_lsn(got.payload);
+        } else return error.Corrupted; // Unreachable for a sane log: the bound exceeds its frames.
+        if (start_lsn) |lsn| {
+            // Reclaimed segments before it are as they should be; it cannot be gone itself.
+            if (lsn < rd.entries[0].first_lsn) return error.Corrupted;
+        }
+        return start_lsn;
+    }
 
     /// Replays the log in `dir` (opened with iteration) into `target` and repairs a torn tail;
     /// see the file header. Errors: `Corrupted`, `ChecksumMismatch` (also for a bad start),

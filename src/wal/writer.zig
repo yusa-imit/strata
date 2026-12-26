@@ -11,7 +11,7 @@
 //! closed (section 9): it moves only after a `File.sync` of the segment returned, or after a
 //! rotation synced the segment it left, or after `init` synced the newest segment it opened
 //! (unless the policy is `.none`): a frame read back may never have been synced, so `init` of a
-//! non-empty log syncs it, and the directory, before it counts the frames it found as durable.
+//! log that it finds syncs it, and the directory, before it counts the frames in it as durable.
 //! `next_lsn < 2^63` always (`error.LsnExhausted` otherwise).
 //! Rotation (section 9): before an `n` byte frame, if the segment already holds a frame and
 //! `offset + n > segment_bytes_max`, the writer syncs the segment, creates `index + 1` with
@@ -31,8 +31,8 @@
 //! there is none at all, as nothing is known to be on the disk.
 //! Failures: a failed sync sets `failed`, and every later `append`, `sync` and `commit` returns
 //! `error.Failed` without touching the files. It is never retried, because the kernel may have
-//! dropped the dirty pages (section 9). Reopening the log is a way out, and so is
-//! `start_segment` for a caller that writes all it needs once more. Any other error leaves the
+//! dropped the dirty pages (section 9). Reopening the log is a way out, and so is a repair for a
+//! caller that writes all it needs once more (`start_segment`). Any other error leaves the
 //! writer as it was. A write that failed may have left a part of its frame behind the end of
 //! the log; the next `append` writes over it, and until then it reads as a torn tail. So a
 //! caller whose disk was full goes on when there is room again.
@@ -65,7 +65,7 @@
 //! the directory is synced through `platform.sync_dir`, a free function in `file/` rather than
 //! a `File` method, so a durable segment is also durable by name. Under `SyncPolicy.none`
 //! nothing is synced, the directory included. Reclaim: the writer never deletes a segment;
-//! `checkpoint.zig` does, and tells the writer through `segments_reclaimed` so `live_count`
+//! `reclaim.zig` does, and tells the writer through `segments_reclaimed` so `live_count`
 //! (and so `segments_max`) counts only live ones. The live segments are the contiguous indices
 //! `oldest_index() .. current.index`.
 
@@ -125,6 +125,8 @@ const Tail = struct {
     file_count: u32,
     live_count: u32,
     newest_index: u32,
+    /// Index of the newest segment with a readable header, or 0.
+    live_index: u32,
 };
 
 const Opened = struct { current: segment.Segment, offset: u64, live_count: u32 };
@@ -166,6 +168,7 @@ fn find_tail(io: Io, gpa: Allocator, dir: Io.Dir, options: segment.Options) Init
         last_lsn = got.lsn;
     } else return error.Corrupted; // Unreachable for a sane log: the bound exceeds its frames.
     const newest = if (rd.file_count == 0) 0 else rd.entries[rd.file_count - 1].index;
+    const live = if (rd.live_count == 0) 0 else rd.entries[rd.live_count - 1].index;
     assert(rd.live_count <= rd.file_count);
     return .{
         .position = rd.position(),
@@ -173,6 +176,7 @@ fn find_tail(io: Io, gpa: Allocator, dir: Io.Dir, options: segment.Options) Init
         .file_count = rd.file_count,
         .live_count = rd.live_count,
         .newest_index = newest,
+        .live_index = live,
     };
 }
 
@@ -223,10 +227,14 @@ fn open_tail(io: Io, dir: Io.Dir, tail: Tail, options: Options) InitError!Opened
     }
     if (tail.live_count < tail.file_count) { // The newest segment was being created.
         try discard_unwritten(io, dir, tail.newest_index, seg_options);
-        const first_lsn = if (tail.live_count == 0) frame.lsn_first else tail.position.lsn;
-        const created = try create_segment(io, dir, tail.newest_index, first_lsn, options);
         const offset = segment.segment_header_size;
-        return .{ .current = created, .offset = offset, .live_count = tail.file_count };
+        // One without a frame, which only a repair leaves behind, is as good as a new one, and
+        // no two segments may start at the same LSN.
+        if (tail.live_count == 0 or tail.position.offset > offset) {
+            const first_lsn = if (tail.live_count == 0) frame.lsn_first else tail.position.lsn;
+            const created = try create_segment(io, dir, tail.newest_index, first_lsn, options);
+            return .{ .current = created, .offset = offset, .live_count = tail.file_count };
+        }
     }
     const seg = segment.Segment.open(io, dir, tail.position.segment_index, seg_options) catch |err|
         switch (err) {
@@ -268,6 +276,9 @@ pub const Writer = struct {
     settled_lsn: Lsn,
     /// A sync failed; changed like `durable_lsn`.
     failed: bool,
+    /// `start_segment` was called after that, and the caller writes what it needs once more:
+    /// frames are taken and synced, but `durable_lsn` stays and nobody else can commit.
+    repairing: bool,
     /// Leader/follower state of `commit`.
     group: group_commit.Group,
     stats: Stats,
@@ -297,12 +308,14 @@ pub const Writer = struct {
         errdefer opened.current.close(io);
 
         // Frames read back may never have reached the disk (a crash after the write, before the
-        // sync): durable means a sync returned after the write (section 9), so make it true.
-        if (tail.last_lsn > 0 and options.sync_policy != .none) try opened.current.sync(io);
-        // The same for its name: a process killed between creating a segment and syncing the
-        // directory leaves a name that a power cut would still take, with every later frame.
-        const found = tail.live_count >= 1 and tail.live_count == tail.file_count;
-        if (found and options.sync_policy != .none) try platform.sync_dir(io, dir);
+        // sync): durable means a sync returned after the write (section 9), so make it true. A
+        // segment without frames needs it too, for its header: a process killed right after it
+        // had written that leaves one that a power cut would still take, from under later frames.
+        const found = opened.current.index <= tail.live_index;
+        if (found and options.sync_policy != .none) {
+            try opened.current.sync(io);
+            try platform.sync_dir(io, dir); // The same for its name.
+        }
         const frame_bytes = opened.offset - segment.segment_header_size;
         target.* = .{
             .dir = dir,
@@ -317,6 +330,7 @@ pub const Writer = struct {
             .durable_lsn = tail.last_lsn,
             .settled_lsn = 0,
             .failed = false,
+            .repairing = false,
             .group = .{},
             .stats = .{},
         };
@@ -341,7 +355,7 @@ pub const Writer = struct {
         return self.current.index - (self.live_count - 1);
     }
 
-    /// Records that the checkpoint deleted the `count` oldest live segments, so a later rotation
+    /// Records that a reclaim deleted the `count` oldest live segments, so a later rotation
     /// may reuse their slots under `segments_max`. The current segment is never reclaimed:
     /// `count < live_count`, a caller contract (asserted).
     pub fn segments_reclaimed(self: *Writer, count: u32) void {
@@ -394,7 +408,7 @@ pub const Writer = struct {
     ) AppendError!Lsn {
         assert(self.buf.len == frame.frame_bytes_max);
         assert(self.next_lsn < frame.lsn_limit);
-        if (self.has_failed()) return error.Failed;
+        if (self.is_stuck()) return error.Failed;
         var length: u64 = 0;
         for (parts) |part| {
             length += part.len;
@@ -445,9 +459,12 @@ pub const Writer = struct {
         return lsn;
     }
 
-    fn has_failed(self: *const Writer) bool {
+    /// True once a sync has failed, unless a repair is under way.
+    fn is_stuck(self: *const Writer) bool {
         assert(self.live_count >= 1);
-        return @atomicLoad(bool, &self.failed, .acquire);
+        const failed = @atomicLoad(bool, &self.failed, .acquire);
+        assert(failed or !self.repairing);
+        return failed and !self.repairing;
     }
 
     /// True when the log says all that the reader has to know about the last sync.
@@ -465,7 +482,7 @@ pub const Writer = struct {
     /// that the next frame starts at `next_lsn`. Errors and effects as for `append`.
     pub fn settle(self: *Writer, io: Io) AppendError!void {
         assert(self.next_lsn < frame.lsn_limit);
-        if (self.has_failed()) return error.Failed;
+        if (self.is_stuck()) return error.Failed;
         if (self.is_settled()) return;
         if (self.next_lsn + frame.synced_size >= frame.lsn_limit) return error.LsnExhausted;
         const durable_lsn = self.durable(); // Another sync may end while this is written.
@@ -489,7 +506,7 @@ pub const Writer = struct {
         if (rule != .commit_frames) return;
         if (!rule.proves(frame_type) and !self.after_commit_point) return;
         try self.sync(io);
-        assert(self.durable() == self.last_lsn);
+        assert(self.repairing or self.durable() == self.last_lsn);
     }
 
     /// Makes every appended frame durable per the `SyncPolicy` and moves `durable_lsn` to the
@@ -499,12 +516,12 @@ pub const Writer = struct {
     pub fn sync(self: *Writer, io: Io) SyncError!void {
         assert(self.durable() <= self.last_lsn);
         assert(self.last_lsn < self.next_lsn);
-        if (self.has_failed()) return error.Failed;
+        if (self.is_stuck()) return error.Failed;
         if (self.durable() == self.last_lsn) return;
         try self.group.hold(io);
         defer self.group.release(io);
 
-        if (self.failed) return error.Failed; // By the leader that was at work.
+        if (self.is_stuck()) return error.Failed; // By the leader that was at work.
         if (self.durable_lsn == self.last_lsn) return;
         self.stats.syncs += 1;
         try self.sync_held(io);
@@ -513,16 +530,23 @@ pub const Writer = struct {
     /// `sync` for whoever has the leadership of `group`.
     fn sync_held(self: *Writer, io: Io) SyncError!void {
         assert(self.group.leader_active);
-        assert(!self.failed);
+        assert(!self.failed or self.repairing);
         self.current.sync(io) catch |err| {
-            if (err != error.Canceled) { // That one says nothing about the disk.
-                self.group.batch_error = err;
-                @atomicStore(bool, &self.failed, true, .release);
-            }
+            if (err != error.Canceled) self.fail(err); // That one says nothing about the disk.
             return err;
         };
+        if (self.repairing) return; // Frames before it may be lost: see `end_repair`.
         @atomicStore(Lsn, &self.durable_lsn, self.last_lsn, .release);
         assert(self.durable_lsn == self.last_lsn);
+    }
+
+    /// Latches the writer. For whoever has the leadership of `group`.
+    fn fail(self: *Writer, err: file.SyncError) void {
+        assert(self.group.leader_active);
+        self.group.batch_error = err;
+        self.repairing = false;
+        @atomicStore(bool, &self.failed, true, .release);
+        assert(self.is_stuck());
     }
 
     /// Returns when `durable_lsn >= upto` (group commit). The first committer whose LSN is not
@@ -576,9 +600,46 @@ pub const Writer = struct {
         try self.group.hold(io); // Nobody may be syncing the segment that is left.
         defer self.group.release(io);
 
-        if (self.failed) return error.Failed;
+        if (self.is_stuck()) return error.Failed;
         try self.sync_held(io);
         try self.enter_segment(io, index);
+    }
+
+    /// Goes on in a new segment, so that all that was appended until now can be deleted once it
+    /// is no longer needed (`reclaim.zig`). Does nothing if the current one holds no frame.
+    ///
+    /// After a failed sync it begins a repair: the caller writes everything it needs once more
+    /// and ends with `Reclaim.checkpoint`. The segment with the frames that may be lost is left
+    /// as it is. Until the end `append` and `sync` work, and every `commit` fails.
+    pub fn start_segment(self: *Writer, io: Io) AppendError!void {
+        assert(self.next_lsn >= self.current.first_lsn);
+        assert(self.offset >= segment.segment_header_size);
+        const is_empty = self.offset == segment.segment_header_size;
+        const seg_options = segment_options(self.options);
+        const next = segment.index_next(self.current.index, self.live_count, seg_options);
+        const index = if (is_empty) self.current.index else try next;
+        try self.group.hold(io);
+        defer self.group.release(io);
+
+        const failed = self.failed;
+        if (!failed) try self.sync_held(io);
+        if (!is_empty) try self.enter_segment(io, index);
+        self.repairing = failed;
+    }
+
+    /// Ends a repair, if one is under way: the last frame is durable, and the segments from
+    /// before the repair are deleted. `Reclaim.checkpoint` calls it.
+    pub fn end_repair(self: *Writer, io: Io) Io.Cancelable!void {
+        assert(self.last_lsn >= frame.lsn_first);
+        assert(!self.is_stuck());
+        if (!self.repairing) return;
+        try self.group.hold(io);
+        defer self.group.release(io);
+
+        self.group.batch_error = null;
+        self.repairing = false;
+        @atomicStore(Lsn, &self.durable_lsn, self.last_lsn, .release);
+        @atomicStore(bool, &self.failed, false, .release);
     }
 
     /// Creates segment `index` and moves on to it. After an error the writer is as it was, unless
@@ -587,7 +648,7 @@ pub const Writer = struct {
         assert(self.group.leader_active);
         assert(index == self.current.index + 1);
         const next = self.create_next(io, index) catch |err| {
-            if (err == error.InputOutput) @atomicStore(bool, &self.failed, true, .release);
+            if (err == error.InputOutput) self.fail(error.InputOutput);
             return err;
         };
         const previous = self.current;
