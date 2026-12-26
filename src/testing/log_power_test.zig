@@ -4,10 +4,10 @@
 //! covered, in order and without a hole; records that none covered may be there or not. Some
 //! records are appended while a sync runs, as by another thread. Now and then the caller writes a
 //! snapshot and lets go of what is before it (`wal/reclaim.zig`), and it does so when a sync has
-//! failed. What the records and snapshots stand for is a number, how many records there were.
-//! Before
-//! the cut the process may have been killed and started again a few times, and the cut may fall
-//! into the recovery after the last one. One of the disks is the start of the next round.
+//! failed. What the records and snapshots stand for is a number, how many records there were. Many
+//! of both are longer than a frame may be here, so they are in parts (`wal/long_record.zig`).
+//! Before the cut the process may have been killed and started again a few times, and the cut may
+//! fall into the recovery after the last one. One of the disks is the start of the next round.
 //! Everything is reproducible from the seed. I/O goes through `std.testing.io`.
 
 const std = @import("std");
@@ -18,6 +18,7 @@ const file = @import("../file/file.zig");
 const fault_io = @import("fault_io.zig");
 const power_cut = @import("power_cut.zig");
 const frame = @import("../wal/frame.zig");
+const long_record = @import("../wal/long_record.zig");
 const reader = @import("../wal/reader.zig");
 const Reclaim = @import("../wal/reclaim.zig").Reclaim;
 const recovery = @import("../wal/recovery.zig");
@@ -43,6 +44,11 @@ const changes_open: u32 = 12;
 const overlap_max: u32 = 2;
 /// Three sectors and more, so that a record can lose any part of itself.
 const record_len_max: u32 = 1700;
+/// Most bytes of a record in a frame.
+const part_bytes_max: u32 = 600;
+/// Bytes of the longest record in the log.
+const record_size_max: u32 =
+    record_len_max + 3 * (frame.frame_header_size + frame.part_prefix_size);
 const segments_max: u32 = 4096;
 const segment_bytes_max: u64 = 9000;
 /// A frame of a snapshot: how many records there were, its number and that of all its frames,
@@ -69,6 +75,8 @@ const Stats = struct {
     reclaimed: u32 = 0,
     /// Images that did not open, because the cut fell into a repair.
     refused: u32 = 0,
+    /// Records that a replay has dropped, because the last part of them is not there.
+    unfinished: u32 = 0,
 
     fn add(self: *Stats, other: Stats) void {
         const segments = @max(self.segments, other.segments);
@@ -101,6 +109,7 @@ const Run = struct {
     replayed: usize,
     /// How many more frames the snapshot has that the replay is in.
     snapshot_rest: u32,
+    joiner: long_record.Joiner,
     /// Number of the directory that holds the log the round starts from.
     base: u32,
     stats: Stats,
@@ -119,6 +128,7 @@ const Run = struct {
             .in_doubt = false,
             .replayed = 0,
             .snapshot_rest = 0,
+            .joiner = .init(gpa, record_len_max),
             .base = 0,
             .stats = .{},
         };
@@ -131,6 +141,7 @@ const Run = struct {
     fn deinit(run: *Run) void {
         assert(run.acknowledged <= run.records.items.len);
         assert(run.base <= rounds);
+        run.joiner.deinit();
         run.records.deinit(gpa);
         run.tmp.cleanup();
         run.* = undefined;
@@ -264,8 +275,9 @@ const Run = struct {
                 std.mem.writeInt(u32, buf[at * 4 ..][0..4], number, .little);
             }
             const len = random.intRangeAtMost(u32, 12, record_len_max);
-            const lsn = try w.append(over, snapshot_type, buf[0..len]);
-            if (first_lsn == 0) first_lsn = lsn;
+            const slices = [_][]const u8{buf[0..len]};
+            const span = try long_record.append(w, over, snapshot_type, &slices, part_bytes_max);
+            if (first_lsn == 0) first_lsn = span.first_lsn;
         }
         assert(first_lsn >= frame.lsn_first);
         _ = try segments.checkpoint(over, first_lsn);
@@ -290,7 +302,7 @@ const Run = struct {
         assert(run.committing == w);
         for (0..run.prng.random().uintAtMost(u32, overlap_max)) |_| {
             // A rotation would wait for the sync, which is one of this thread here.
-            const need = record_len_max + frame.frame_header_size + frame.synced_size;
+            const need = record_size_max + frame.synced_size;
             if (w.offset + need > segment_bytes_max) return;
             try run.append(w, run.fio.io());
             run.stats.overlapped += 1;
@@ -305,7 +317,8 @@ const Run = struct {
         var buf: [record_len_max]u8 = undefined;
         fill(buf[0..len], run.records.items.len);
         try run.records.ensureUnusedCapacity(gpa, 1);
-        _ = try w.append(over, .record, buf[0..len]);
+        const slices = [_][]const u8{ buf[0..3], buf[3..len] };
+        _ = try long_record.append(w, over, .record, &slices, part_bytes_max);
         run.records.appendAssumeCapacity(len);
     }
 
@@ -359,7 +372,8 @@ const Run = struct {
         const len = run.records.items[found];
         var buf: [record_len_max]u8 = undefined;
         fill(buf[0..len], found);
-        const appended = w.append(io, .record, buf[0..len]);
+        const slices = [_][]const u8{buf[0..len]};
+        const appended = long_record.append(&w, io, .record, &slices, part_bytes_max);
         w.deinit(io, gpa);
         _ = try appended;
         try run.replay(io, dir);
@@ -372,12 +386,14 @@ const Run = struct {
         assert(run.acknowledged <= run.records.items.len);
         run.replayed = 0;
         run.snapshot_rest = 0;
+        run.joiner.joined = 0;
         const log_options = segment_options(.synced_frames);
         const start_lsn = try recovery.Recovery.find_start(over, gpa, dir, log_options);
         _ = try recovery.Recovery.replay(over, gpa, dir, .{ .ptr = run, .vtable = &vtable }, .{
             .from_lsn = start_lsn orelse 0,
             .segment_options = log_options,
         });
+        run.stats.unfinished += @intFromBool(run.joiner.joined > 0);
         assert(run.replayed <= run.records.items.len);
     }
 
@@ -386,26 +402,34 @@ const Run = struct {
     fn apply_fn(ptr: *anyopaque, _: Io, f: frame.Frame) recovery.ApplyError!void {
         const run: *Run = @ptrCast(@alignCast(ptr));
         assert(f.lsn >= frame.lsn_first);
-        if (f.frame_type == .synced) return;
-        if (f.frame_type == snapshot_type) return run.apply_snapshot(f);
         // A snapshot without its end is behind everything that it stands for.
-        if (f.frame_type == .checkpoint) return if (run.snapshot_rest > 0) error.Corrupted;
+        if (f.frame_type == .checkpoint and run.snapshot_rest > 0) return error.Corrupted;
+        const was_joined = run.joiner.joined;
+        const taken = run.joiner.take(f) catch |err| switch (err) {
+            error.OutOfMemory => return error.Failed,
+            error.Corrupted, error.RecordTooLong => return error.Corrupted,
+        };
+        const is_dropped = was_joined > 0 and run.joiner.joined < was_joined and
+            (taken == null or taken.?.first_lsn == f.lsn);
+        run.stats.unfinished += @intFromBool(is_dropped);
+        const record = taken orelse return;
+        if (record.frame_type == snapshot_type) return run.apply_snapshot(record.payload);
         run.snapshot_rest = 0;
         const number = run.replayed;
         if (number == run.records.items.len) return error.Corrupted;
-        if (f.payload.len != run.records.items[number]) return error.Corrupted;
+        const len = run.records.items[number];
         var expected: [record_len_max]u8 = undefined;
-        fill(expected[0..f.payload.len], number);
-        if (!std.mem.eql(u8, expected[0..f.payload.len], f.payload)) return error.Corrupted;
+        fill(expected[0..len], number);
+        if (!std.mem.eql(u8, expected[0..len], record.payload)) return error.Corrupted;
         run.replayed += 1;
     }
 
-    fn apply_snapshot(run: *Run, f: frame.Frame) recovery.ApplyError!void {
-        assert(f.frame_type == snapshot_type);
+    fn apply_snapshot(run: *Run, payload: []const u8) recovery.ApplyError!void {
+        assert(payload.len >= 12);
         assert(run.replayed <= run.records.items.len);
-        const covered = std.mem.readInt(u32, f.payload[0..4], .little);
-        const index = std.mem.readInt(u32, f.payload[4..8], .little);
-        const count = std.mem.readInt(u32, f.payload[8..12], .little);
+        const covered = std.mem.readInt(u32, payload[0..4], .little);
+        const index = std.mem.readInt(u32, payload[4..8], .little);
+        const count = std.mem.readInt(u32, payload[8..12], .little);
         if (index > 0 and run.snapshot_rest != count - index) return error.Corrupted;
         run.snapshot_rest = count - index - 1;
         const is_start = run.replayed == 0; // Else it is behind the records that it stands for.
@@ -483,4 +507,5 @@ test "log power: a cut takes no committed record, and the log always opens" {
     try testing.expect(stats.repairs >= seeds / 2);
     try testing.expect(stats.reclaimed >= stats.images / 4);
     try testing.expect(stats.refused <= stats.images / 2);
+    try testing.expect(stats.unfinished >= stats.images / 20);
 }

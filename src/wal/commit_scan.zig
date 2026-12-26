@@ -62,7 +62,7 @@ pub const CommitScan = struct {
         switch (f.frame_type) {
             .commit => try self.on_commit(f),
             .checkpoint => try self.on_checkpoint(f),
-            .record, .synced, .page_image, .page_images, _ => self.frames_after += 1,
+            .record, .synced, .part, .page_image, .page_images, _ => self.frames_after += 1,
         }
     }
 

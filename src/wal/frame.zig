@@ -31,7 +31,7 @@ pub const frame_header_size: u32 = 17;
 pub const frame_bytes_max: u32 = 1 << 20;
 pub const payload_bytes_max: u32 = frame_bytes_max - frame_header_size;
 
-/// Frame type byte. 0 is never valid, 6..15 and 17..127 are reserved (4 is `commit`, ADR-0005
+/// Frame type byte. 0 is never valid, 7..15 and 17..127 are reserved (4 is `commit`, ADR-0005
 /// section 8; 16 is `page_images`, ADR-0004 section 9), 128..255 belong to consumers.
 pub const Type = enum(u8) {
     record = 1,
@@ -39,6 +39,7 @@ pub const Type = enum(u8) {
     checkpoint = 3,
     commit = 4,
     synced = 5,
+    part = 6,
     page_images = 16,
     _,
 };
@@ -60,6 +61,10 @@ const synced_payload_size: u32 = 8;
 pub const synced_size: u32 = frame_header_size + synced_payload_size;
 /// Bytes of a whole `commit` or `checkpoint` frame.
 pub const commit_point_size: u32 = frame_header_size + commit_payload_size;
+/// `part` payload prefix: `record_type u8`, `total u64`, `offset u64`.
+pub const part_prefix_size: u32 = 17;
+/// Most bytes of a record that one `part` frame can hold.
+pub const part_bytes_max: u32 = payload_bytes_max - part_prefix_size;
 /// `page_images` payload prefix: `count u32` then `page_size u32`.
 pub const images_prefix_size: u32 = 8;
 /// Most images a `page_images` payload can hold: the smallest page size fills the frame.
@@ -103,8 +108,9 @@ fn put(comptime T: type, bytes: []u8, offset: u32, value: T) void {
 /// True when `payload` is legal for `type_byte` in a frame at `lsn` (ADR-0003 section 6):
 /// record and consumer types (128..255) take any payload; `page_image` is a page id then a
 /// valid page size; `checkpoint` is a `redo_lsn` in `[1, lsn]`; `commit` is a `first_lsn` in
-/// `[1, lsn)`; `synced` is the LSN of an earlier frame; `page_images` is the layout of
-/// `page_images_valid`; 0 and the other reserved types 6..127 never.
+/// `[1, lsn)`; `synced` is the LSN of an earlier frame; `part` is some of a longer record;
+/// `page_images` is the layout of `page_images_valid`; 0 and the other reserved types 7..127
+/// never.
 pub fn payload_valid(type_byte: u8, lsn: Lsn, payload: []const u8) bool {
     assert(payload.len <= payload_bytes_max);
     assert(lsn < lsn_limit);
@@ -113,6 +119,7 @@ pub fn payload_valid(type_byte: u8, lsn: Lsn, payload: []const u8) bool {
     const checkpoint: u8 = @backingInt(Type.checkpoint);
     const commit: u8 = @backingInt(Type.commit);
     const synced: u8 = @backingInt(Type.synced);
+    const part: u8 = @backingInt(Type.part);
     const page_images: u8 = @backingInt(Type.page_images);
     return switch (type_byte) {
         0 => false,
@@ -121,7 +128,8 @@ pub fn payload_valid(type_byte: u8, lsn: Lsn, payload: []const u8) bool {
         checkpoint => checkpoint_valid(lsn, payload),
         commit => commit_valid(lsn, payload),
         synced => synced_valid(lsn, payload),
-        6...15 => false,
+        part => part_valid(payload),
+        7...15 => false,
         page_images => page_images_valid(payload),
         17...127 => false,
         128...255 => true,
@@ -189,6 +197,57 @@ fn synced_valid(lsn: Lsn, payload: []const u8) bool {
     if (payload.len != synced_payload_size) return false;
     const durable_lsn = get(u64, payload, 0);
     return durable_lsn >= lsn_first and durable_lsn < lsn;
+}
+
+/// True for the types whose payload belongs to the consumer: `record` and 128..255. Only a record
+/// of these can be in parts.
+pub fn is_record(frame_type: Type) bool {
+    const type_byte: u8 = @backingInt(frame_type);
+    assert(@backingInt(Type.record) < 128);
+    return frame_type == .record or type_byte >= 128;
+}
+
+fn part_valid(payload: []const u8) bool {
+    assert(payload.len <= payload_bytes_max);
+    assert(part_prefix_size <= payload_bytes_max);
+    if (payload.len <= part_prefix_size) return false; // At least one byte of the record.
+    if (!is_record(@fromBackingInt(payload[0]))) return false;
+    const total = get(u64, payload, 1);
+    const offset = get(u64, payload, 9);
+    const len = payload.len - part_prefix_size;
+    if (total >= lsn_limit) return false;
+    if (len >= total) return false; // A record that fits one frame is no `part`.
+    return offset <= total - len;
+}
+
+/// Some of the bytes of a record: `data` is what it has from `offset` on.
+pub const Part = struct { record_type: Type, total: u64, offset: u64, data: []const u8 };
+
+/// The start of the payload of a `part` frame (ADR-0003 section 6); the bytes of the record
+/// follow it.
+pub fn part_prefix(record_type: Type, total: u64, offset: u64) [part_prefix_size]u8 {
+    assert(is_record(record_type));
+    assert(offset < total);
+    assert(total < lsn_limit);
+    var bytes: [part_prefix_size]u8 = undefined;
+    bytes[0] = @backingInt(record_type);
+    put(u64, &bytes, 1, total);
+    put(u64, &bytes, 9, offset);
+    return bytes;
+}
+
+/// The fields of a decoded `part` frame's payload; `data` borrows from it. Precondition: the
+/// payload came from a decoded `part` frame.
+pub fn part_of(payload: []const u8) Part {
+    assert(part_valid(payload));
+    const part: Part = .{
+        .record_type = @fromBackingInt(payload[0]),
+        .total = get(u64, payload, 1),
+        .offset = get(u64, payload, 9),
+        .data = payload[part_prefix_size..],
+    };
+    assert(part.data.len >= 1);
+    return part;
 }
 
 /// The 8-byte payload of a `synced` frame (ADR-0003 section 6): `durable_lsn`, the LSN of a frame
@@ -371,4 +430,5 @@ test {
     _ = @import("frame_images_test.zig");
     _ = @import("frame_commit_test.zig");
     _ = @import("frame_synced_test.zig");
+    _ = @import("frame_part_test.zig");
 }

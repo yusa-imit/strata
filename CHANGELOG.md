@@ -21,6 +21,8 @@ All notable changes to this project are documented in this file. The format foll
   names in the log the frame at which a replay starts, and deletes the segments before it.
   `Writer.start_segment` makes room for that and `Recovery.find_start` finds the start again. The
   same steps repair a log after a failed sync without reopening it (ADR-0003 section 10).
+- Records longer than a frame, which is at most 1 MiB: `wal.long_record.append` writes them in
+  `part` frames (type 6) and `wal.Joiner` returns them whole from a replay (ADR-0003 section 6).
 - For callers of the parts: `wal.segment.TailRule`, `Recovery.sync_log` (makes a log durable before
   redo builds on it), `Checkpoint.adopt` (lets a reopened log finish a reclaim that a crash cut
   short) and `PageManager.sync_writes` (one file sync, page 0 left as it is).
