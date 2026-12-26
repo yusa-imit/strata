@@ -582,7 +582,7 @@ pub const Reader = struct {
     ) NextError!bool {
         assert(image.len <= frame.frame_bytes_max);
         assert(self.offset < self.length);
-        if (self.options.tail_rule == .every_frame) return false; // `proof_after` sees them all.
+        if (self.options.tail_rule != .commit_frames) return false; // `proof_after` decides.
         if (!frame.was_commit_point(image, self.lsn)) return false;
         const at = self.offset + frame.commit_point_size;
         const lsn_at = self.lsn + frame.commit_point_size;
@@ -637,9 +637,23 @@ pub const Reader = struct {
             const frame_type: frame.Type = @fromBackingInt(bytes[y + frame.offset_type]);
             if (!self.options.tail_rule.proves(frame_type)) continue;
             try read_exact(io, seg, self.buf[0..total], at);
-            if (frame.intact(self.buf[0..total], lsn_at)) return true;
+            if (self.is_proof(self.buf[0..total], lsn_at)) return true;
         }
         return false;
+    }
+
+    /// True when `image`, whose type may prove it, is an intact frame at `lsn_at` that was
+    /// written only once the frame at the cursor was durable.
+    fn is_proof(self: *const Reader, image: []const u8, lsn_at: Lsn) bool {
+        assert(image.len >= frame.frame_header_size);
+        assert(lsn_at > self.lsn);
+        if (!frame.intact(image, lsn_at)) return false;
+        if (self.options.tail_rule != .synced_frames) return true; // Its type is proof enough.
+        const found = frame.decode(image, lsn_at) catch |err| switch (err) {
+            // Written whole and wrong by rule: it does not say what was durable.
+            error.TornWrite, error.ChecksumMismatch, error.Corrupted => return false,
+        };
+        return frame.synced_lsn(found.payload) >= self.lsn;
     }
 };
 

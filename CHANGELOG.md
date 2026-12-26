@@ -10,6 +10,11 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 - `kv.Db.free_list_state`: whether `open` found the free list sound, rebuilt it, or had to give it
   up because the tree is damaged as well (`page/freelist_repair.zig`, ADR-0002 section 7).
+- `TailRule.synced_frames` and the WAL frame `synced` (type 5): the rule for a log that is synced
+  now and then, or while its caller goes on appending. After a sync the writer notes in the log how
+  far it got, so a reader tells a tail that a power cut has torn from damage, at one sync per
+  commit where `commit_frames` needs two (ADR-0003 sections 8 and 9). `Writer.settle` writes the
+  note early.
 - For callers of the parts: `wal.segment.TailRule`, `Recovery.sync_log` (makes a log durable before
   redo builds on it), `Checkpoint.adopt` (lets a reopened log finish a reclaim that a crash cut
   short) and `PageManager.sync_writes` (one file sync, page 0 left as it is).

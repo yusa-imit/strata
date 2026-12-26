@@ -163,9 +163,10 @@ pub const Checkpoint = struct {
     pub fn run(self: *Checkpoint, io: Io) RunError!Result {
         self.check_invariants();
         self.stage = .idle;
-        const lsn_c = self.log.next_lsn;
-        if (self.pages.wal_lsn >= lsn_c) return error.Corrupted; // Foreign log: no side effect.
+        if (self.pages.wal_lsn >= self.log.next_lsn) return error.Corrupted; // Foreign log.
         if (self.pool.dirty_lsn_max() > self.log.last_lsn) return error.PagesAheadOfLog;
+        try self.log.settle(io); // The payload has the LSN of its own frame.
+        const lsn_c = self.log.next_lsn;
 
         var payload: [payload_size]u8 = undefined;
         std.mem.writeInt(u64, &payload, lsn_c, .little);

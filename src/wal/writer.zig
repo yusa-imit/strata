@@ -23,6 +23,12 @@
 //! only after every frame before it is durable, and the next frame only after it is, so `append`
 //! syncs first when either is pending. A power cut therefore never keeps a commit point and
 //! loses a frame before it, nor keeps a frame of the next group and loses the commit point.
+//! Synced frames: under `TailRule.synced_frames` the log says how far it is durable: before the
+//! first frame that follows a sync, `append` writes a `synced` frame with `durable_lsn`. It takes
+//! an LSN of its own, so the frame asked for may not start at the old `next_lsn`; `settle` writes
+//! it early, for a caller that needs the LSN before. No sync is added. A segment starts without
+//! one, because the reader knows that every older segment was durable; under `SyncPolicy.none`
+//! there is none at all, as nothing is known to be on the disk.
 //! Latch: an I/O failure after validation (a write, a sync, a rotation step) sets `failed`, and
 //! every later `append` and `sync` returns `error.Failed` without touching the files. A failed
 //! sync is never retried (the kernel may have dropped the dirty pages, section 9), and a
@@ -252,6 +258,8 @@ pub const Writer = struct {
     after_commit_point: bool,
     /// LSN of the last frame known durable, or 0; never above `last_lsn`.
     durable_lsn: Lsn,
+    /// The `durable_lsn` in the last `synced` frame that this writer has written, or 0.
+    settled_lsn: Lsn,
     failed: bool,
     /// Leader/follower state of `commit`.
     group: group_commit.Group,
@@ -300,6 +308,7 @@ pub const Writer = struct {
             .last_lsn = tail.last_lsn,
             .after_commit_point = false, // Whatever the last frame is, it was just synced.
             .durable_lsn = tail.last_lsn,
+            .settled_lsn = 0,
             .failed = false,
             .group = .{},
             .stats = .{},
@@ -396,22 +405,58 @@ pub const Writer = struct {
         if (!frame.payload_valid(@backingInt(frame_type), self.next_lsn, payload)) {
             return error.InvalidFrame;
         }
-        if (self.next_lsn + total >= frame.lsn_limit) return error.LsnExhausted;
-        const full = self.offset + total > self.options.segment_bytes_max;
+        const more: u32 = if (self.is_settled()) 0 else frame.synced_size;
+        if (self.next_lsn + total + more >= frame.lsn_limit) return error.LsnExhausted;
+        const full = self.offset + total + more > self.options.segment_bytes_max;
         if (full and self.offset > segment.segment_header_size) try self.rotate(io);
         try self.sync_before(io, frame_type);
+        try self.settle(io); // Writes nothing after a rotation.
 
         const lsn = self.next_lsn;
         const used = frame.seal(self.buf, lsn, frame_type, payload_len);
         assert(used == total);
-        self.failed = true; // Cleared below; a failed write may leave a partial frame behind.
-        try self.current.append(io, self.buf[0..used], self.offset);
-        self.failed = false;
-        self.offset += used;
-        self.next_lsn += used;
-        self.last_lsn = lsn;
+        try self.write_frame(io, self.buf[0..used]);
         self.after_commit_point = frame_type == .commit or frame_type == .checkpoint;
         return lsn;
+    }
+
+    /// Writes the encoded frame `image` at the end of the current segment.
+    fn write_frame(self: *Writer, io: Io, image: []const u8) file.WriteError!void {
+        assert(!self.failed);
+        assert(image.len >= frame.frame_header_size);
+        self.failed = true; // Cleared below; a failed write may leave a partial frame behind.
+        try self.current.append(io, image, self.offset);
+        self.failed = false;
+        self.last_lsn = self.next_lsn;
+        self.offset += image.len;
+        self.next_lsn += image.len;
+    }
+
+    /// True when the log says all that the reader has to know about the last sync.
+    fn is_settled(self: *const Writer) bool {
+        assert(self.settled_lsn <= self.durable_lsn);
+        assert(self.durable_lsn <= self.last_lsn);
+        if (self.options.tail_rule != .synced_frames) return true;
+        if (self.options.sync_policy == .none) return true;
+        // Damage in an older segment is always reported, so only this one matters.
+        return self.durable_lsn == self.settled_lsn or self.durable_lsn < self.current.first_lsn;
+    }
+
+    /// Writes the `synced` frame that the next `append` would write first, if there is one, so
+    /// that the next frame starts at `next_lsn`. Errors and effects as for `append`.
+    pub fn settle(self: *Writer, io: Io) AppendError!void {
+        assert(self.next_lsn < frame.lsn_limit);
+        if (self.failed) return error.Failed;
+        if (self.is_settled()) return;
+        if (self.next_lsn + frame.synced_size >= frame.lsn_limit) return error.LsnExhausted;
+        const durable_lsn = self.durable_lsn;
+        const payload = frame.synced_payload(durable_lsn);
+        var image: [frame.synced_size]u8 = undefined;
+        const used = frame.encode(&image, self.next_lsn, .synced, &payload);
+        assert(used == image.len);
+        try self.write_frame(io, &image);
+        self.settled_lsn = durable_lsn;
+        assert(self.is_settled());
     }
 
     /// `TailRule.commit_frames`: a commit point (a `commit` or `checkpoint` frame) may exist on
@@ -422,7 +467,7 @@ pub const Writer = struct {
         assert(!self.failed);
         assert(self.durable_lsn <= self.last_lsn);
         const rule = self.options.tail_rule;
-        if (rule == .every_frame) return;
+        if (rule != .commit_frames) return;
         if (!rule.proves(frame_type) and !self.after_commit_point) return;
         try self.sync(io);
         assert(self.durable_lsn == self.last_lsn);
@@ -518,6 +563,7 @@ pub const Writer = struct {
         assert(self.next_lsn < frame.lsn_limit);
         const frame_bytes = self.offset - segment.segment_header_size;
         assert(self.next_lsn == self.current.first_lsn + frame_bytes);
+        assert(self.settled_lsn <= self.durable_lsn);
         assert(self.durable_lsn <= self.last_lsn);
         assert(self.last_lsn < self.next_lsn);
         if (self.last_lsn == 0) assert(self.durable_lsn == 0);
