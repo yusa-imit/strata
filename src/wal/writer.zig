@@ -214,6 +214,8 @@ fn discard_unwritten(io: Io, dir: Io.Dir, index: u32, options: segment.Options) 
     var name: [segment.name_size]u8 = @splat(0);
     segment.format_name(index, &name);
     try dir.deleteFile(io, &name);
+    // As in `discard_next`: the log may go on in the segment before this one.
+    if (options.sync_policy != .none) try platform.sync_dir(io, dir);
 }
 
 /// The newest segment, ready to append to: opened where the reader stopped, or (re)created when
@@ -659,8 +661,9 @@ pub const Writer = struct {
         assert(self.current.first_lsn == self.next_lsn);
     }
 
-    /// The new segment `index`. A file of that name can only be what a call that failed before
-    /// has left: nobody else creates segments while this writer has the newest one locked.
+    /// The new segment `index`. After an error none of it is left, or else the writer has failed:
+    /// a reader takes a newer segment, whole or not, for the proof that the current one was
+    /// synced to its end, which it is not once the writer has gone on in it.
     fn create_next(
         self: *Writer,
         io: Io,
@@ -668,13 +671,36 @@ pub const Writer = struct {
     ) (segment.CreateError || file.SyncError)!segment.Segment {
         assert(index > self.current.index);
         assert(self.next_lsn > self.current.first_lsn);
-        return create_segment(io, self.dir, index, self.next_lsn, self.options) catch |err| {
+        if (create_segment(io, self.dir, index, self.next_lsn, self.options)) |created| {
+            return created;
+        } else |err| {
+            if (err == error.InputOutput) return err; // The caller latches the writer.
+            self.discard_next(io, index) catch {
+                self.fail(error.InputOutput);
+                return err;
+            };
+            // Only what a writer that had failed could not delete can have been in the way: nobody
+            // else creates segments while this one has the newest one locked.
             if (err != error.PathAlreadyExists) return err;
-            var name: [segment.name_size]u8 = @splat(0);
-            segment.format_name(index, &name);
-            self.dir.deleteFile(io, &name) catch return err;
-            return create_segment(io, self.dir, index, self.next_lsn, self.options);
+        }
+        return create_segment(io, self.dir, index, self.next_lsn, self.options);
+    }
+
+    /// Deletes the file of segment `index`, if there is one, for good.
+    fn discard_next(
+        self: *Writer,
+        io: Io,
+        index: u32,
+    ) (Io.Dir.DeleteFileError || file.SyncError)!void {
+        assert(self.group.leader_active);
+        assert(index > self.current.index);
+        var name: [segment.name_size]u8 = @splat(0);
+        segment.format_name(index, &name);
+        self.dir.deleteFile(io, &name) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |other| return other,
         };
+        if (self.options.sync_policy != .none) try platform.sync_dir(io, self.dir);
     }
 
     /// Asserts internal consistency: counters, buffer and the LSN identity of section 5.

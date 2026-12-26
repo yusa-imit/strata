@@ -319,9 +319,10 @@ it is reopened through recovery.
 **Failed write.** Any other error leaves the writer as it was: a write that failed has moved
 nothing, and the next frame goes to the same place. Part of the failed frame may stay behind the
 end of the log until then. It is not intact, so it reads as a torn tail. A rotation that fails
-after the old segment was synced leaves that one current, and a later one replaces the file it has
-left. So a log whose disk was full goes on when there is room again. `InputOutput` from the
-creation of a segment counts as a failed sync.
+after the old segment was synced leaves that one current, and deletes the file it has begun. That
+must be durable before the next frame, or else the writer latches: a newer file, whatever is in it,
+tells a reader that the old segment was synced to its end. So a log whose disk was full goes on
+when there is room again. `InputOutput` from the creation of a segment counts as a failed sync.
 
 **Appending during a sync.** `commit` may overlap an `append`. The leader notes the last frame
 before its sync and claims no other, though a later one may have got through too. Rotation takes
