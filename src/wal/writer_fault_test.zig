@@ -199,12 +199,13 @@ test "writer: a disk that is full in a rotation leaves the old segment current" 
         defer w.deinit(testing.io, testing.allocator);
 
         const first = try fx.append_ok(&w, fx.payload_of(0, 100));
-        for (0..2) |_| { // The second time the file of the first one is in the way.
+        for (0..2) |_| {
             const refused = w.append(fio.io(), .record, fx.payload_of(1, 100));
             try testing.expectError(error.NoSpaceLeft, refused);
             w.check_invariants();
             try fx.expect_position(&w, 1, room, 118);
-            try sfx.expect_open_error(error.Unwritten, tmp.dir, 2);
+            // A half-made file would say that the old one was synced to its end.
+            try sfx.expect_open_error(error.FileNotFound, tmp.dir, 2);
             try testing.expectEqual(first, w.durable_lsn); // Synced before it was left.
             try w.commit(testing.io, first);
         }
@@ -214,6 +215,28 @@ test "writer: a disk that is full in a rotation leaves the old segment current" 
     }
     const payloads = [_][]const u8{ fx.payload_of(0, 100), fx.payload_of(1, 100) };
     try fx.expect_log(tmp.dir, 4, &.{ 1, 118 }, &payloads);
+}
+
+test "writer: a half-made segment that cannot be deleted latches the writer" {
+    const room: u64 = header_size + 117;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fio: fault_io.FaultIo = undefined;
+    var plan = write_plan(.zero);
+    plan.delete_fail_after = 0;
+    fault_io.FaultIo.init(&fio, testing.io, plan);
+    var w: Writer = undefined;
+    try fx.open_ok(&w, tmp.dir, fx.options(4, room, .fsync));
+    defer w.deinit(testing.io, testing.allocator);
+
+    _ = try fx.append_ok(&w, fx.payload_of(0, 100));
+    const refused = w.append(fio.io(), .record, fx.payload_of(1, 100));
+    try testing.expectError(error.NoSpaceLeft, refused);
+    // There is room for it in the old segment, which a reader would take for synced as a whole.
+    try testing.expectError(error.Failed, w.append(testing.io, .record, ""));
+    try w.start_segment(testing.io); // A repair takes the file for its own.
+    try testing.expectEqual(@as(Lsn, 118), try fx.append_ok(&w, pa));
+    try fx.expect_position(&w, 2, header_size + 22, 140);
 }
 
 test "writer: short writes still land whole frames" {

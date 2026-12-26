@@ -5,7 +5,8 @@
 //! records are appended while a sync runs, as by another thread. Now and then the caller writes a
 //! snapshot and lets go of what is before it (`wal/reclaim.zig`), and it does so when a sync has
 //! failed. What the records and snapshots stand for is a number, how many records there were. Many
-//! of both are longer than a frame may be here, so they are in parts (`wal/long_record.zig`).
+//! of both are longer than a frame may be here, so they are in parts (`wal/long_record.zig`). For a
+//! while the disk may also be full.
 //! Before the cut the process may have been killed and started again a few times, and the cut may
 //! fall into the recovery after the last one. One of the disks is the start of the next round.
 //! Everything is reproducible from the seed. I/O goes through `std.testing.io`.
@@ -77,6 +78,8 @@ const Stats = struct {
     refused: u32 = 0,
     /// Records that a replay has dropped, because the last part of them is not there.
     unfinished: u32 = 0,
+    /// Records that a full disk has refused.
+    full: u32 = 0,
 
     fn add(self: *Stats, other: Stats) void {
         const segments = @max(self.segments, other.segments);
@@ -223,9 +226,11 @@ const Run = struct {
 
         run.acknowledged = run.records.items.len; // `init` has synced what it found.
         var segments: Reclaim = .init(&w);
-        for (0..ops_max) |_| run.op(&w, &segments, over) catch |err| return run.excuse(err);
+        for (0..ops_max) |_| {
+            run.op(&w, &segments, over) catch |err| return run.excuse(err);
+            run.stats.segments = @max(run.stats.segments, w.live_count);
+        }
         run.disk.cut_after = run.disk.calls; // Killed between two ops.
-        run.stats.segments = @max(run.stats.segments, w.live_count);
     }
 
     /// An error is no failure of the test if the disk has caused it.
@@ -248,6 +253,7 @@ const Run = struct {
             return;
         }
         if (random.uintLessThan(u32, 16) == 0) return run.rewrite(w, segments, over);
+        if (random.uintLessThan(u32, 16) == 0) return run.fill_disk(w, over);
         if (random.uintLessThan(u32, 32) != 0) return run.append(w, over);
         run.fio.plan.sync_fail_after = run.fio.sync_calls;
         const result = w.commit(over, w.last_lsn);
@@ -259,6 +265,35 @@ const Run = struct {
             run.stats.repairs += 1;
         };
         run.in_doubt = false; // There was nothing to sync, or it has been made up for.
+    }
+
+    /// Appends until the disk has no room, which it has again afterwards.
+    fn fill_disk(run: *Run, w: *Writer, over: Io) !void {
+        assert(run.fio.plan.write == .none);
+        assert(run.committing == null);
+        const random = run.prng.random();
+        const wants_segment = random.boolean();
+        run.fio.plan.after_calls = run.fio.write_calls;
+        if (!wants_segment) run.fio.plan.after_calls += random.uintLessThan(u32, 16);
+        run.fio.plan.write = .zero;
+        defer run.fio.plan.write = .none;
+        if (wants_segment) { // For a snapshot, which is given up then.
+            return w.start_segment(over) catch |err| switch (err) {
+                error.NoSpaceLeft => if (run.disk.is_off()) return err,
+                else => return err,
+            };
+        }
+        for (0..16) |_| {
+            run.append(w, over) catch |err| switch (err) {
+                error.NoSpaceLeft => {
+                    if (run.disk.is_off()) return err; // That is what a create says then.
+                    run.stats.full += 1;
+                    return;
+                },
+                else => return err,
+            };
+        }
+        unreachable; // Each append writes at least once.
     }
 
     /// Writes a snapshot and makes it the start of the log.
@@ -508,4 +543,5 @@ test "log power: a cut takes no committed record, and the log always opens" {
     try testing.expect(stats.reclaimed >= stats.images / 4);
     try testing.expect(stats.refused <= stats.images / 2);
     try testing.expect(stats.unfinished >= stats.images / 20);
+    try testing.expect(stats.full >= seeds);
 }

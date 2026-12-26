@@ -66,8 +66,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 - A `Writer` whose write failed is no longer latched: the next `append` takes the same place, also
-  after a rotation that failed, so a log goes on when a full disk has room again. Only a failed
-  sync still latches it.
+  after a rotation that failed, so a log goes on when a full disk has room again. The file that
+  rotation has begun is deleted first: left there, it said that the old segment was synced to its
+  end, and a power cut later on made a log of `synced_frames` unreadable. Only a failed sync, or
+  a file that cannot be deleted, latches the writer.
 - A log written by a `kv.Db` before the `commit` frame existed is unreadable: its `checkpoint`
   frames follow frames of no group and are `Corrupted`, and a crashed one has no commit point, so
   its frames are cut. This is fine: `kv.Db` is unreleased.
