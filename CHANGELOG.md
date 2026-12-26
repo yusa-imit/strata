@@ -15,6 +15,8 @@ All notable changes to this project are documented in this file. The format foll
   far it got, so a reader tells a tail that a power cut has torn from damage, at one sync per
   commit where `commit_frames` needs two (ADR-0003 sections 8 and 9). `Writer.settle` writes the
   note early.
+- `Writer.commit` may overlap an `append`, so one thread goes on writing while others wait for the
+  disk. `Writer.durable` reads how far the log is durable from any thread.
 - For callers of the parts: `wal.segment.TailRule`, `Recovery.sync_log` (makes a log durable before
   redo builds on it), `Checkpoint.adopt` (lets a reopened log finish a reclaim that a crash cut
   short) and `PageManager.sync_writes` (one file sync, page 0 left as it is).
@@ -57,6 +59,9 @@ All notable changes to this project are documented in this file. The format foll
   and directory entries are not modeled.
 
 ### Changed
+- A `Writer` whose write failed is no longer latched: the next `append` takes the same place, also
+  after a rotation that failed, so a log goes on when a full disk has room again. Only a failed
+  sync still latches it.
 - A log written by a `kv.Db` before the `commit` frame existed is unreadable: its `checkpoint`
   frames follow frames of no group and are `Corrupted`, and a crashed one has no commit point, so
   its frames are cut. This is fine: `kv.Db` is unreleased.

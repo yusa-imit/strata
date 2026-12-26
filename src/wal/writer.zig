@@ -18,7 +18,7 @@
 //! `first_lsn = next_lsn`, syncs the new file and then the directory, and only then writes the
 //! frame; a lone frame may exceed the option. The next segment is created, and so locked,
 //! before the previous one is closed, so there is no gap in the lock. `SegmentLimit` and
-//! `SegmentIndexExhausted` are refused before any side effect and do not latch the writer.
+//! `SegmentIndexExhausted` are refused before any side effect.
 //! Commit points: under `TailRule.commit_frames` a `commit` or `checkpoint` frame is written
 //! only after every frame before it is durable, and the next frame only after it is, so `append`
 //! syncs first when either is pending. A power cut therefore never keeps a commit point and
@@ -29,12 +29,13 @@
 //! it early, for a caller that needs the LSN before. No sync is added. A segment starts without
 //! one, because the reader knows that every older segment was durable; under `SyncPolicy.none`
 //! there is none at all, as nothing is known to be on the disk.
-//! Latch: an I/O failure after validation (a write, a sync, a rotation step) sets `failed`, and
-//! every later `append` and `sync` returns `error.Failed` without touching the files. A failed
-//! sync is never retried (the kernel may have dropped the dirty pages, section 9), and a
-//! failed write may have left a partial frame; reopening the log is the way out. A caller that
-//! uses `append` after `LsnExhausted`, `PayloadTooLarge`, `InvalidFrame` or a segment limit
-//! error finds the writer unchanged.
+//! Failures: a failed sync sets `failed`, and every later `append`, `sync` and `commit` returns
+//! `error.Failed` without touching the files. It is never retried, because the kernel may have
+//! dropped the dirty pages (section 9). Reopening the log is a way out, and so is
+//! `start_segment` for a caller that writes all it needs once more. Any other error leaves the
+//! writer as it was. A write that failed may have left a part of its frame behind the end of
+//! the log; the next `append` writes over it, and until then it reads as a torn tail. So a
+//! caller whose disk was full goes on when there is room again.
 //! Opening: `init` reads the whole log through `Reader` (no `from_lsn` until recovery, item 7)
 //! to learn the last LSN. A torn tail is `error.RecoveryRequired`: truncating it is recovery's
 //! job, so the writer never repairs data. The one thing it rewrites is a newest segment that
@@ -49,9 +50,12 @@
 //! group commit item grows it into a batch) from the `gpa` it is given, plus the reader's
 //! temporary allocations, freed before `init` returns. `append`, `sync` and `position` allocate
 //! nothing, and no allocator is stored: `deinit` takes the same `gpa` back. `io` is per call
-//! (ADR-0001). Thread-safety: `commit` calls may overlap each other (group commit, see
-//! `group_commit.zig`); `append`, `sync` and `deinit` are for one caller and must not overlap a
-//! `commit`. `commit` allocates nothing and has no batch buffer: `append` writes through, so
+//! (ADR-0001). Thread-safety: one caller at a time appends (`append`, `append_parts`, `settle`,
+//! `start_segment`, `sync`, `position`). `commit` may be called by anyone at any time, also while
+//! that one appends (group commit, see `group_commit.zig`). An `append` waits for a running sync
+//! only where it rotates or, under `commit_frames`, where it syncs itself. Whoever commits says
+//! up to which LSN, so it has to be told that by the one who appended. `deinit` overlaps nothing.
+//! `commit` allocates nothing and has no batch buffer: `append` writes through, so
 //! `group_commit_bytes_max` bounds the pending bytes a leader waits for, not a buffer.
 //! Cost sketch: `init` reads the log once (see `reader.zig`); `append` is one CRC32C pass and
 //! one positional write of the frame, plus a rotation (two syncs and a directory sync) once per
@@ -252,14 +256,17 @@ pub const Writer = struct {
     offset: u64,
     /// LSN of the next frame.
     next_lsn: Lsn,
-    /// LSN of the last frame appended, or 0.
+    /// LSN of the last frame appended, or 0. Whoever commits reads it while others append, so
+    /// it changes only once the frame is written, and atomically.
     last_lsn: Lsn,
     /// The last frame appended was a `commit` or `checkpoint` frame; see `sync_before`.
     after_commit_point: bool,
-    /// LSN of the last frame known durable, or 0; never above `last_lsn`.
+    /// LSN of the last frame known durable, or 0; never above `last_lsn`. Changed atomically by
+    /// whoever has the leadership of `group`. Another thread reads it with `durable`.
     durable_lsn: Lsn,
     /// The `durable_lsn` in the last `synced` frame that this writer has written, or 0.
     settled_lsn: Lsn,
+    /// A sync failed; changed like `durable_lsn`.
     failed: bool,
     /// Leader/follower state of `commit`.
     group: group_commit.Group,
@@ -358,8 +365,8 @@ pub const Writer = struct {
     /// Writes one frame at the end of the log and returns its LSN. The frame is written, not
     /// durable: `sync` makes it so. `PayloadTooLarge` (over `payload_bytes_max`), `InvalidFrame`
     /// (a payload or type ADR-0003 section 6 forbids), `LsnExhausted` (the frame would end at
-    /// `2^63`), `SegmentLimit` and `SegmentIndexExhausted` leave the writer unchanged. `Failed`
-    /// means an earlier I/O error latched it. Any I/O error here latches it.
+    /// `2^63`), `SegmentLimit`, `SegmentIndexExhausted` and an error of the write leave the
+    /// writer as it was. `Failed` means that a sync has failed.
     pub fn append(
         self: *Writer,
         io: Io,
@@ -387,7 +394,7 @@ pub const Writer = struct {
     ) AppendError!Lsn {
         assert(self.buf.len == frame.frame_bytes_max);
         assert(self.next_lsn < frame.lsn_limit);
-        if (self.failed) return error.Failed;
+        if (self.has_failed()) return error.Failed;
         var length: u64 = 0;
         for (parts) |part| {
             length += part.len;
@@ -422,41 +429,53 @@ pub const Writer = struct {
 
     /// Writes the encoded frame `image` at the end of the current segment.
     fn write_frame(self: *Writer, io: Io, image: []const u8) file.WriteError!void {
-        assert(!self.failed);
         assert(image.len >= frame.frame_header_size);
-        self.failed = true; // Cleared below; a failed write may leave a partial frame behind.
+        assert(image.len <= frame.frame_bytes_max);
         try self.current.append(io, image, self.offset);
-        self.failed = false;
-        self.last_lsn = self.next_lsn;
+        const lsn = self.next_lsn;
         self.offset += image.len;
-        self.next_lsn += image.len;
+        @atomicStore(Lsn, &self.next_lsn, lsn + image.len, .monotonic);
+        @atomicStore(Lsn, &self.last_lsn, lsn, .release); // Last: it says that the frame is there.
+    }
+
+    /// The LSN of the last frame known durable, or 0. For any thread.
+    pub fn durable(self: *const Writer) Lsn {
+        const lsn = @atomicLoad(Lsn, &self.durable_lsn, .acquire);
+        assert(lsn < frame.lsn_limit);
+        return lsn;
+    }
+
+    fn has_failed(self: *const Writer) bool {
+        assert(self.live_count >= 1);
+        return @atomicLoad(bool, &self.failed, .acquire);
     }
 
     /// True when the log says all that the reader has to know about the last sync.
     fn is_settled(self: *const Writer) bool {
-        assert(self.settled_lsn <= self.durable_lsn);
-        assert(self.durable_lsn <= self.last_lsn);
+        const durable_lsn = self.durable();
+        assert(self.settled_lsn <= durable_lsn);
+        assert(durable_lsn <= self.last_lsn);
         if (self.options.tail_rule != .synced_frames) return true;
         if (self.options.sync_policy == .none) return true;
         // Damage in an older segment is always reported, so only this one matters.
-        return self.durable_lsn == self.settled_lsn or self.durable_lsn < self.current.first_lsn;
+        return durable_lsn == self.settled_lsn or durable_lsn < self.current.first_lsn;
     }
 
     /// Writes the `synced` frame that the next `append` would write first, if there is one, so
     /// that the next frame starts at `next_lsn`. Errors and effects as for `append`.
     pub fn settle(self: *Writer, io: Io) AppendError!void {
         assert(self.next_lsn < frame.lsn_limit);
-        if (self.failed) return error.Failed;
+        if (self.has_failed()) return error.Failed;
         if (self.is_settled()) return;
         if (self.next_lsn + frame.synced_size >= frame.lsn_limit) return error.LsnExhausted;
-        const durable_lsn = self.durable_lsn;
+        const durable_lsn = self.durable(); // Another sync may end while this is written.
         const payload = frame.synced_payload(durable_lsn);
         var image: [frame.synced_size]u8 = undefined;
         const used = frame.encode(&image, self.next_lsn, .synced, &payload);
         assert(used == image.len);
         try self.write_frame(io, &image);
         self.settled_lsn = durable_lsn;
-        assert(self.is_settled());
+        assert(durable_lsn < self.last_lsn);
     }
 
     /// `TailRule.commit_frames`: a commit point (a `commit` or `checkpoint` frame) may exist on
@@ -464,29 +483,46 @@ pub const Writer = struct {
     /// does. A no-op for the other rule, between two frames of a group, and when nothing is
     /// pending: a caller that commits each group before it starts the next pays one sync here.
     fn sync_before(self: *Writer, io: Io, frame_type: frame.Type) SyncError!void {
-        assert(!self.failed);
-        assert(self.durable_lsn <= self.last_lsn);
+        assert(self.durable() <= self.last_lsn);
+        assert(self.offset >= segment.segment_header_size);
         const rule = self.options.tail_rule;
         if (rule != .commit_frames) return;
         if (!rule.proves(frame_type) and !self.after_commit_point) return;
         try self.sync(io);
-        assert(self.durable_lsn == self.last_lsn);
+        assert(self.durable() == self.last_lsn);
     }
 
     /// Makes every appended frame durable per the `SyncPolicy` and moves `durable_lsn` to the
     /// last one, only after the file sync returned. A no-op when nothing is pending. A failure
-    /// leaves `durable_lsn` as it was, latches the writer and is not retried (section 9).
+    /// leaves `durable_lsn` as it was, latches the writer and is not retried (section 9). Only for
+    /// the one who appends; anyone else calls `commit`.
     pub fn sync(self: *Writer, io: Io) SyncError!void {
-        assert(self.durable_lsn <= self.last_lsn);
+        assert(self.durable() <= self.last_lsn);
         assert(self.last_lsn < self.next_lsn);
-        if (self.failed) return error.Failed;
+        if (self.has_failed()) return error.Failed;
+        if (self.durable() == self.last_lsn) return;
+        try self.group.hold(io);
+        defer self.group.release(io);
+
+        if (self.failed) return error.Failed; // By the leader that was at work.
         if (self.durable_lsn == self.last_lsn) return;
-        self.failed = true;
-        try self.current.sync(io);
-        self.failed = false;
-        self.group.batch_error = null;
-        self.durable_lsn = self.last_lsn;
         self.stats.syncs += 1;
+        try self.sync_held(io);
+    }
+
+    /// `sync` for whoever has the leadership of `group`.
+    fn sync_held(self: *Writer, io: Io) SyncError!void {
+        assert(self.group.leader_active);
+        assert(!self.failed);
+        self.current.sync(io) catch |err| {
+            if (err != error.Canceled) { // That one says nothing about the disk.
+                self.group.batch_error = err;
+                @atomicStore(bool, &self.failed, true, .release);
+            }
+            return err;
+        };
+        @atomicStore(Lsn, &self.durable_lsn, self.last_lsn, .release);
+        assert(self.durable_lsn == self.last_lsn);
     }
 
     /// Returns when `durable_lsn >= upto` (group commit). The first committer whose LSN is not
@@ -495,15 +531,15 @@ pub const Writer = struct {
     /// failed leader sync returns its error to the leader and every follower waiting on it,
     /// latches the writer (later calls: `Failed`) and is not retried. `upto` must be an LSN
     /// returned by `append` (or 0), so a batch always ends at or past it. Commits may overlap
-    /// each other; `append`, `sync` and `deinit` must not overlap a `commit`, the caller
-    /// serializes them. No allocation, no `io.concurrent`.
+    /// each other and an `append`: what is appended while the sync runs may or may not be on
+    /// the disk afterwards, and counts as not. No allocation, no `io.concurrent`.
     pub fn commit(self: *Writer, io: Io, upto: Lsn) CommitError!void {
-        assert(upto <= self.last_lsn);
+        assert(upto <= @atomicLoad(Lsn, &self.last_lsn, .acquire));
         assert(self.buf.len == frame.frame_bytes_max);
         const turn = try self.group.enter(io, &self.stats, upto, &self.durable_lsn, &self.failed);
         if (turn == .done) return;
 
-        const pending = self.next_lsn - self.durable_lsn;
+        const pending = @atomicLoad(Lsn, &self.next_lsn, .monotonic) - self.durable();
         const window = self.options.group_commit_window;
         if (pending < self.options.group_commit_bytes_max and window.nanoseconds > 0) {
             io.sleep(window, .awake) catch |err| {
@@ -511,7 +547,7 @@ pub const Writer = struct {
                 return err;
             };
         }
-        const target = self.last_lsn;
+        const target = @atomicLoad(Lsn, &self.last_lsn, .acquire);
         assert(target >= upto);
         const outcome: group_commit.Outcome = if (self.current.sync(io)) |_|
             .{ .synced = target }
@@ -527,27 +563,57 @@ pub const Writer = struct {
             .abandoned => return error.Canceled,
             .synced => {},
         }
-        assert(self.durable_lsn >= upto);
+        assert(self.durable() >= upto);
     }
 
     /// Section 9 rotation: sync the full segment, create the next one, then hand the lock over.
     /// The limit errors come first, before any side effect.
     fn rotate(self: *Writer, io: Io) AppendError!void {
         assert(self.offset > segment.segment_header_size);
-        assert(!self.failed);
+        assert(self.next_lsn > self.current.first_lsn);
         const seg_options = segment_options(self.options);
         const index = try segment.index_next(self.current.index, self.live_count, seg_options);
-        self.failed = true; // Cleared on success; a half-made segment is recovery's to see.
-        try self.current.sync(io);
-        self.durable_lsn = self.last_lsn;
-        const next = try create_segment(io, self.dir, index, self.next_lsn, self.options);
+        try self.group.hold(io); // Nobody may be syncing the segment that is left.
+        defer self.group.release(io);
+
+        if (self.failed) return error.Failed;
+        try self.sync_held(io);
+        try self.enter_segment(io, index);
+    }
+
+    /// Creates segment `index` and moves on to it. After an error the writer is as it was, unless
+    /// it was `InputOutput`: then it has failed, because the disk has.
+    fn enter_segment(self: *Writer, io: Io, index: u32) AppendError!void {
+        assert(self.group.leader_active);
+        assert(index == self.current.index + 1);
+        const next = self.create_next(io, index) catch |err| {
+            if (err == error.InputOutput) @atomicStore(bool, &self.failed, true, .release);
+            return err;
+        };
         const previous = self.current;
         self.current = next;
         self.offset = segment.segment_header_size;
         self.live_count += 1;
-        self.failed = false;
         previous.close(io); // After the new segment is locked: no gap.
-        assert(self.current.index == index);
+        assert(self.current.first_lsn == self.next_lsn);
+    }
+
+    /// The new segment `index`. A file of that name can only be what a call that failed before
+    /// has left: nobody else creates segments while this writer has the newest one locked.
+    fn create_next(
+        self: *Writer,
+        io: Io,
+        index: u32,
+    ) (segment.CreateError || file.SyncError)!segment.Segment {
+        assert(index > self.current.index);
+        assert(self.next_lsn > self.current.first_lsn);
+        return create_segment(io, self.dir, index, self.next_lsn, self.options) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+            var name: [segment.name_size]u8 = @splat(0);
+            segment.format_name(index, &name);
+            self.dir.deleteFile(io, &name) catch return err;
+            return create_segment(io, self.dir, index, self.next_lsn, self.options);
+        };
     }
 
     /// Asserts internal consistency: counters, buffer and the LSN identity of section 5.

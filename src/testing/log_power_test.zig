@@ -1,7 +1,8 @@
 //! Power cut tests of a log that stands alone, without pages (`TailRule.synced_frames`): a
 //! caller appends records, syncs now and then and is told by `commit` what is on the disk. What
 //! a cut leaves (`power_cut.zig`) must always open, and hold every record that a `commit`
-//! covered, in order and without a hole; records that none covered may be there or not. Before
+//! covered, in order and without a hole; records that none covered may be there or not. Some
+//! records are appended while a sync runs, as by another thread. Before
 //! the cut the process may have been killed and started again a few times, and the cut may fall
 //! into the recovery after the last one. One of the disks is the start of the next round.
 //! Everything is reproducible from the seed. I/O goes through `std.testing.io`.
@@ -34,6 +35,8 @@ const images_per_round: u32 = 24;
 const changes_per_op: u32 = 3;
 /// Changes an open makes at most, roughly.
 const changes_open: u32 = 12;
+/// Records appended before and after the model has made a file durable, in the same sync.
+const overlap_max: u32 = 2;
 /// Three sectors and more, so that a record can lose any part of itself.
 const record_len_max: u32 = 1700;
 const segments_max: u32 = 4096;
@@ -49,6 +52,8 @@ const Stats = struct {
     holes: u32 = 0,
     kills: u32 = 0,
     segments: u32 = 0,
+    /// Records appended while a sync ran.
+    overlapped: u32 = 0,
 };
 
 /// Initialised in place: the fault wrapper points at the disk model.
@@ -57,6 +62,10 @@ const Run = struct {
     prng: std.Random.DefaultPrng,
     disk: Disk,
     fio: fault_io.FaultIo,
+    /// The writer while it commits: `overlapped_sync` appends to it.
+    committing: ?*Writer,
+    /// The sync of `fio`, which `overlapped_sync` stands in front of.
+    sync_file: *const fn (?*anyopaque, Io.File) Io.File.SyncError!void,
     /// The length of every record in the log, oldest first; its bytes follow from its number.
     records: std.ArrayList(u32),
     /// So many of them were on the disk, as `commit` or the last open said.
@@ -74,6 +83,8 @@ const Run = struct {
             .prng = .init(seed),
             .disk = undefined,
             .fio = undefined,
+            .committing = null,
+            .sync_file = undefined,
             .records = .empty,
             .acknowledged = 0,
             .replayed = 0,
@@ -129,6 +140,8 @@ const Run = struct {
             .after_calls = 0,
             .disk = &run.disk,
         });
+        run.sync_file = run.fio.vtable.fileSync;
+        run.fio.vtable.fileSync = overlapped_sync;
         const kills = random.uintAtMost(u32, kills_max);
         for (0..kills + 1) |_| { // The last stop is the cut; before it, the disk stays on.
             const span = if (random.boolean()) changes_open else ops_max * changes_per_op;
@@ -180,10 +193,44 @@ const Run = struct {
         assert(run.acknowledged <= run.records.items.len);
         assert(w.durable_lsn <= w.last_lsn);
         if (random.uintLessThan(u32, 8) == 0) {
+            const covered = run.records.items.len; // Those of the overlap are not.
+            run.committing = w;
+            defer run.committing = null;
             try w.commit(over, w.last_lsn);
-            run.acknowledged = run.records.items.len;
+            run.acknowledged = covered;
             return;
         }
+        return run.append(w, over);
+    }
+
+    /// A sync of `fio` during which the writer that commits goes on appending.
+    fn overlapped_sync(userdata: ?*anyopaque, synced: Io.File) Io.File.SyncError!void {
+        const fio: *fault_io.FaultIo = @ptrCast(@alignCast(userdata));
+        const run: *Run = @fieldParentPtr("fio", fio);
+        assert(run.fio.vtable.fileSync == overlapped_sync);
+        const w = run.committing orelse return run.sync_file(userdata, synced);
+        run.overlap(w) catch return error.InputOutput;
+        try run.sync_file(userdata, synced);
+        run.overlap(w) catch return error.InputOutput;
+        assert(run.committing == w);
+    }
+
+    fn overlap(run: *Run, w: *Writer) !void {
+        assert(w.group.leader_active);
+        assert(run.committing == w);
+        for (0..run.prng.random().uintAtMost(u32, overlap_max)) |_| {
+            // A rotation would wait for the sync, which is one of this thread here.
+            const need = record_len_max + frame.frame_header_size + frame.synced_size;
+            if (w.offset + need > segment_bytes_max) return;
+            try run.append(w, run.fio.io());
+            run.stats.overlapped += 1;
+        }
+    }
+
+    fn append(run: *Run, w: *Writer, over: Io) !void {
+        const random = run.prng.random();
+        assert(run.acknowledged <= run.records.items.len);
+        assert(w.durable_lsn <= w.last_lsn);
         const len = random.intRangeAtMost(u32, 4, record_len_max);
         var buf: [record_len_max]u8 = undefined;
         fill(buf[0..len], run.records.items.len);
@@ -324,6 +371,7 @@ test "log power: a cut takes no committed record, and the log always opens" {
         stats.short += run.stats.short;
         stats.holes += run.stats.holes;
         stats.kills += run.stats.kills;
+        stats.overlapped += run.stats.overlapped;
         stats.segments = @max(stats.segments, run.stats.segments);
     }
     // The run was no empty one, and the older rule would not have done.
@@ -331,4 +379,5 @@ test "log power: a cut takes no committed record, and the log always opens" {
     try testing.expect(stats.holes >= stats.images / 50);
     try testing.expect(stats.kills >= seeds);
     try testing.expect(stats.segments >= 3);
+    try testing.expect(stats.overlapped >= seeds);
 }
