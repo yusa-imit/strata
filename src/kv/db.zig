@@ -299,7 +299,7 @@ const State = struct {
 
     /// Syncs directory names after a create, unless the policy is `.none` (ADR-0003 section 9).
     fn sync_names(self: *const State, dir: Io.Dir) Error!void {
-        assert(dir.handle >= 0);
+        assert(platform.is_open(dir.handle));
         if (self.options.sync_policy == .none) return;
         platform.sync_dir(self.io, dir) catch |err| return map(err);
     }
@@ -568,7 +568,7 @@ fn open_sub(state: *State, dir: Io.Dir, sub_path: []const u8) Error!bool {
     state.sub = dir.openDir(io, sub_path, .{ .iterate = true }) catch |err| return map(err);
     errdefer state.sub.close(io);
 
-    assert(state.sub.handle >= 0);
+    assert(platform.is_open(state.sub.handle));
 
     var entries = state.sub.iterate();
     const first = entries.next(io) catch |err| return map(err);
@@ -700,7 +700,7 @@ fn probe_log(state: *State, gpa: Allocator) Error!void {
 }
 
 fn close_files(state: *State, gpa: Allocator) void {
-    assert(state.wal_dir.handle >= 0);
+    assert(platform.is_open(state.wal_dir.handle));
     assert(state.writer.live_count >= 1);
     state.writer.deinit(state.io, gpa);
     state.pm.close(state.io);

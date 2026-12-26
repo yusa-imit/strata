@@ -23,6 +23,7 @@ const model_fx = @import("kv_model_fixtures.zig");
 const validate_mod = @import("../btree/validate.zig");
 const fault_io = @import("fault_io.zig");
 const power_cut = @import("power_cut.zig");
+const platform = @import("../file/platform.zig");
 
 const Db = kv_fx.Db;
 const Disk = power_cut.Disk;
@@ -167,7 +168,7 @@ pub const Run = struct {
     /// reach the model, and over the plain `Io` without any, because nothing cuts that one.
     fn open_db(run: *Run, over: Io, dir: Io.Dir) !Db {
         assert(run.ops.options.sync_policy == .fsync);
-        assert(dir.handle >= 0);
+        assert(platform.is_open(dir.handle));
         var options = run.ops.options;
         if (over.userdata == io.userdata) options.sync_policy = .none;
         return Db.open(over, testing.allocator, dir, kv_fx.sub_path, options);

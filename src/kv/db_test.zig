@@ -11,6 +11,7 @@ const header = @import("../page/header.zig");
 const manager = @import("../page/manager.zig");
 const node = @import("../btree/node.zig");
 const fx = @import("db_fixtures.zig");
+const platform = @import("../file/platform.zig");
 
 const Db = fx.Db;
 
@@ -129,7 +130,7 @@ test "db: OutOfMemory at every allocation of open leaves nothing behind" {
 
 fn expect_unlocked(dir: Io.Dir, name: []const u8) !void {
     assert(name.len >= 1);
-    assert(dir.handle >= 0);
+    assert(platform.is_open(dir.handle));
     var sub = dir.openDir(testing.io, name, .{ .iterate = true }) catch |err| {
         try testing.expectEqual(error.FileNotFound, err); // Failed before the directory existed.
         return;
@@ -307,7 +308,7 @@ fn create_closed(tmp: *testing.TmpDir, options: fx.Options) !void {
 }
 
 fn sub_dir(tmp: *testing.TmpDir) !Io.Dir {
-    assert(tmp.dir.handle >= 0);
+    assert(platform.is_open(tmp.dir.handle));
     assert(fx.sub_path.len >= 1);
     return tmp.dir.openDir(testing.io, fx.sub_path, .{ .iterate = true });
 }

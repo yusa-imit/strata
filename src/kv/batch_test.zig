@@ -14,6 +14,7 @@ const segment = @import("../wal/segment.zig");
 const db_mod = @import("db.zig");
 const batch = @import("batch.zig");
 const fx = @import("db_fixtures.zig");
+const platform = @import("../file/platform.zig");
 
 const Db = fx.Db;
 const WriteBatch = batch.WriteBatch;
@@ -76,7 +77,7 @@ fn shape_of(dir: Io.Dir, name: []const u8) !Shape {
 /// The bytes of the one log segment of `<tmp>/<name>`; the caller frees them.
 fn log_bytes(dir: Io.Dir, name: []const u8) ![]u8 {
     assert(name.len >= 1);
-    assert(dir.handle >= 0);
+    assert(platform.is_open(dir.handle));
     var path_buf: [96]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/wal/{s}", .{ name, log_name });
     return dir.readFileAlloc(testing.io, path, testing.allocator, .limited(64 << 20));
