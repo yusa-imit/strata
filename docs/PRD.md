@@ -389,6 +389,7 @@ pub fn restore(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, in: *I
 - 쓰는 트랜잭션은 한 번에 하나다. 차례를 기다리는 시간에는 한도를 둘 수 있다.
 - 롤백과 세이브포인트는 흔적을 남기지 않고, 트랜잭션은 메모리보다 커도 된다.
 - 커밋 하나에 싱크 한 번. 닫힌 데이터베이스는 파일 하나다.
+- 열어 둔 채로 한 커밋을 새 파일에 복사할 수 있다(백업).
 
 ```zig
 pub const Store = struct {

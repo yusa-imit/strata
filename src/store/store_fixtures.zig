@@ -11,6 +11,8 @@ pub const Transaction = @import("transaction.zig").Transaction;
 
 pub const Store = store_mod.Store;
 pub const Snapshot = store_mod.Snapshot;
+pub const Counts = store_mod.Counts;
+pub const page_id_first = store_mod.page_id_first;
 pub const Options = store_mod.Options;
 pub const name = "test.db";
 pub const log_name = "test.db-wal";

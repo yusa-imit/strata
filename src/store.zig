@@ -9,6 +9,7 @@
 pub const store = @import("store/store.zig");
 pub const Store = store.Store;
 pub const Snapshot = store.Snapshot;
+pub const Counts = store.Counts;
 pub const View = store.View;
 pub const Options = store.Options;
 pub const Error = store.Error;

@@ -9,7 +9,7 @@
 //! The parts: `transaction.zig` is the writer, `savepoint.zig` its way back to a point in between;
 //! `disk.zig` has the page file, the log and the order of syncs; `shard.zig` with `versions.zig`
 //! and `frames.zig`, and `snapshots.zig`, are what is in memory; `open.zig` creates, opens and
-//! recovers. A store in memory has no disk; all else is the same.
+//! recovers; `copy.zig` makes backups. A store in memory has no disk; all else is the same.
 //!
 //! Thread-safety: every public call here may come from any thread. `mutex` guards `snapshots`,
 //! `committed` and the turn, each shard has a lock for its pages, and no call holds a lock while it
@@ -27,6 +27,7 @@ const file = @import("../file/file.zig");
 const header = @import("../page/header.zig");
 const frame = @import("../wal/frame.zig");
 const segment = @import("../wal/segment.zig");
+const copy = @import("copy.zig");
 const disk_mod = @import("disk.zig");
 const errors = @import("errors.zig");
 const meta_page = @import("meta.zig");
@@ -112,6 +113,9 @@ pub const View = struct {
     }
 };
 
+/// Pages of a store, the two of strata included, and how many of them are free to be used again.
+pub const Counts = struct { pages: u32, free: u32 };
+
 /// One commit, seen for as long as the reader likes.
 pub const Snapshot = struct {
     store: *Store,
@@ -130,15 +134,39 @@ pub const Snapshot = struct {
         self.store.release(io, view);
     }
 
-    /// Pages of the store at this commit, the two of strata included.
-    pub fn page_count(self: *const Snapshot, io: Io) Error!u32 {
+    /// What the store counts, as of this commit.
+    pub fn counts(self: *const Snapshot, io: Io) Error!Counts {
+        const meta = try self.read_meta(io);
+        assert(meta.free_count < meta.page_count);
+        assert((meta.free_head == null) == (meta.free_count == 0));
+        return .{ .pages = meta.page_count, .free = meta.free_count };
+    }
+
+    /// The meta page of this commit. For `copy.zig` and `counts`.
+    pub fn read_meta(self: *const Snapshot, io: Io) Error!meta_page.Meta {
         const view = try self.read(io, @backingInt(meta_page.id));
         defer self.release(io, view);
 
         const meta = try meta_page.Meta.decode(view.bytes);
         assert(meta.page_count >= meta_page.page_count_min);
         assert(meta.free_count <= meta.page_count - meta_page.page_count_min);
-        return meta.page_count;
+        return meta;
+    }
+
+    /// Writes this commit to the new file `name` in `dir`, a store of its own in one file, while
+    /// others read and write. `AlreadyExists` when there is a file by that name with something in
+    /// it. After an error nothing new is there; after a crash there may be a file that `open`
+    /// refuses with `Corrupted`.
+    pub fn copy_to(
+        self: *const Snapshot,
+        io: Io,
+        dir: Io.Dir,
+        name: []const u8,
+        sync_policy: file.SyncPolicy,
+    ) (Error || error{AlreadyExists})!void {
+        assert(name.len >= 1);
+        assert(self.lsn < frame.lsn_limit);
+        return copy.copy(self, io, dir, name, sync_policy);
     }
 
     /// True while nothing has been committed since.
