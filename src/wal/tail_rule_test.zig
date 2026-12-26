@@ -100,8 +100,12 @@ test "tail rule: only a commit point proves the frames before it durable" {
     try testing.expect(TailRule.commit_frames.proves(.checkpoint));
     for ([_]frame.Type{ .record, .page_image, .page_images, @fromBackingInt(200) }) |other| {
         try testing.expect(!TailRule.commit_frames.proves(other));
+        try testing.expect(!TailRule.synced_frames.proves(other));
         try testing.expect(TailRule.every_frame.proves(other));
     }
+    try testing.expect(!TailRule.commit_frames.proves(.synced));
+    try testing.expect(!TailRule.synced_frames.proves(.commit));
+    try testing.expect(TailRule.synced_frames.proves(.synced));
 }
 
 test "tail rule: the writer syncs what is pending before a commit point, and only then" {
@@ -262,4 +266,122 @@ test "tail rule: a lost record as long as a commit frame is still a torn tail" {
         try file.writePositionalAll(io, &left, segment.segment_header_size);
         try testing.expectError(error.TornWrite, read_all(tmp.dir, .commit_frames));
     }
+}
+
+test "tail rule: the first frame after a sync says how far that got, and costs no sync" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fio: FaultIo = undefined;
+    FaultIo.init(&fio, io, .{ .write = .none, .read = .none, .after_calls = 0 });
+    var w: Writer = undefined;
+    try Writer.init(&w, fio.io(), gpa, tmp.dir, options(.synced_frames, 1 << 20));
+    const opened = fio.sync_calls;
+    const first = try w.append(fio.io(), .record, &record);
+    const second = try w.append(fio.io(), .record, &record);
+    try testing.expectEqual(frame_end(first), second); // Nothing was synced: nothing to say.
+    try w.commit(fio.io(), first); // Covers the second one too.
+    const third = try w.append(fio.io(), .record, &record);
+    try testing.expectEqual(frame_end(second) + frame.synced_size, third);
+    try testing.expectEqual(frame_end(third), try w.append(fio.io(), .record, &record));
+    try testing.expectEqual(opened + 1, fio.sync_calls);
+    w.deinit(io, gpa);
+
+    var rd: reader.Reader = undefined;
+    try reader.Reader.open(&rd, io, gpa, tmp.dir, .{
+        .segments_max = 8,
+        .sync_policy = .none,
+        .tail_rule = .synced_frames,
+    });
+    defer rd.deinit(io, gpa);
+    for (0..2) |_| try testing.expectEqual(frame.Type.record, (try rd.next(io)).?.frame_type);
+    const synced = (try rd.next(io)).?;
+    try testing.expectEqual(frame.Type.synced, synced.frame_type);
+    try testing.expectEqual(second, frame.synced_lsn(synced.payload));
+}
+
+/// The LSN right behind the frame of a `record` at `lsn`.
+fn frame_end(lsn: frame.Lsn) frame.Lsn {
+    assert(lsn >= frame.lsn_first);
+    assert(record.len == record_len);
+    return lsn + frame.frame_header_size + record_len;
+}
+
+/// Three records, a sync, a fourth record behind the `synced` frame that belongs to the sync.
+/// Returns the LSNs of the records.
+fn write_synced(dir: Io.Dir) ![4]frame.Lsn {
+    var w: Writer = undefined;
+    try Writer.init(&w, io, gpa, dir, options(.synced_frames, 1 << 20));
+    defer w.deinit(io, gpa);
+
+    var lsns: [4]frame.Lsn = undefined;
+    for (lsns[0..3]) |*lsn| lsn.* = try w.append(io, .record, &record);
+    try w.commit(io, lsns[2]);
+    lsns[3] = try w.append(io, .record, &record);
+    assert(w.last_lsn == lsns[3]);
+    assert(w.durable_lsn == lsns[2]);
+    return lsns;
+}
+
+test "tail rule: under synced_frames a damaged frame that a sync covered is reported" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const lsns = try write_synced(tmp.dir);
+    try testing.expectEqual(@as(u32, 5), try read_all(tmp.dir, .synced_frames));
+    for (lsns[0..3]) |lsn| {
+        try damage(tmp.dir, lsn);
+        try testing.expectError(error.ChecksumMismatch, read_all(tmp.dir, .synced_frames));
+        try damage(tmp.dir, lsn);
+    }
+    // Not covered yet, with or without the frames behind it.
+    try damage(tmp.dir, lsns[3]);
+    try testing.expectError(error.TornWrite, read_all(tmp.dir, .synced_frames));
+}
+
+test "tail rule: under synced_frames an intact frame behind a damaged one proves nothing" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const lsns = try write_synced(tmp.dir);
+    // The `synced` frame names the three records before it, not itself.
+    const synced = lsns[3] - frame.synced_size;
+    try damage(tmp.dir, synced);
+    try testing.expectError(error.TornWrite, read_all(tmp.dir, .synced_frames));
+    try testing.expectError(error.ChecksumMismatch, read_all(tmp.dir, .every_frame));
+}
+
+test "tail rule: under SyncPolicy.none nothing is said to be on the disk" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var given = options(.synced_frames, 1 << 20);
+    given.sync_policy = .none;
+    var w: Writer = undefined;
+    try Writer.init(&w, io, gpa, tmp.dir, given);
+    defer w.deinit(io, gpa);
+
+    const first = try w.append(io, .record, &record);
+    try w.commit(io, first);
+    try testing.expectEqual(frame_end(first), try w.append(io, .record, &record));
+}
+
+test "tail rule: settle writes the synced frame that is due, once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var w: Writer = undefined;
+    // Room for a record, a `synced` frame and no other record.
+    const room = segment.segment_header_size + frame_end(1) - 1 + frame.synced_size;
+    try Writer.init(&w, io, gpa, tmp.dir, options(.synced_frames, room));
+    defer w.deinit(io, gpa);
+
+    try w.settle(io);
+    try testing.expectEqual(frame.lsn_first, w.next_lsn);
+    const first = try w.append(io, .record, &record);
+    try w.commit(io, first);
+    try w.settle(io);
+    const settled = w.next_lsn;
+    try testing.expectEqual(frame_end(first) + frame.synced_size, settled);
+    try w.settle(io);
+    try testing.expectEqual(settled, w.next_lsn);
+    // The next segment starts without one: everything before it is durable, as always.
+    try testing.expectEqual(settled, try w.append(io, .record, &record));
+    try testing.expectEqual(@as(u32, 2), w.live_count);
+    try testing.expectEqual(settled, w.current.first_lsn);
 }

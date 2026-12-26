@@ -31,13 +31,14 @@ pub const frame_header_size: u32 = 17;
 pub const frame_bytes_max: u32 = 1 << 20;
 pub const payload_bytes_max: u32 = frame_bytes_max - frame_header_size;
 
-/// Frame type byte. 0 is never valid, 5..15 and 17..127 are reserved (4 is `commit`, ADR-0005
+/// Frame type byte. 0 is never valid, 6..15 and 17..127 are reserved (4 is `commit`, ADR-0005
 /// section 8; 16 is `page_images`, ADR-0004 section 9), 128..255 belong to consumers.
 pub const Type = enum(u8) {
     record = 1,
     page_image = 2,
     checkpoint = 3,
     commit = 4,
+    synced = 5,
     page_images = 16,
     _,
 };
@@ -54,6 +55,9 @@ pub const offset_type: u32 = 16;
 const page_id_size: u32 = 4;
 const checkpoint_payload_size: u32 = 8;
 const commit_payload_size: u32 = 8;
+const synced_payload_size: u32 = 8;
+/// Bytes of a whole `synced` frame.
+pub const synced_size: u32 = frame_header_size + synced_payload_size;
 /// Bytes of a whole `commit` or `checkpoint` frame.
 pub const commit_point_size: u32 = frame_header_size + commit_payload_size;
 /// `page_images` payload prefix: `count u32` then `page_size u32`.
@@ -99,8 +103,8 @@ fn put(comptime T: type, bytes: []u8, offset: u32, value: T) void {
 /// True when `payload` is legal for `type_byte` in a frame at `lsn` (ADR-0003 section 6):
 /// record and consumer types (128..255) take any payload; `page_image` is a page id then a
 /// valid page size; `checkpoint` is a `redo_lsn` in `[1, lsn]`; `commit` is a `first_lsn` in
-/// `[1, lsn)`; `page_images` is the layout of `page_images_valid`; 0 and the other reserved
-/// types 5..127 never.
+/// `[1, lsn)`; `synced` is the LSN of an earlier frame; `page_images` is the layout of
+/// `page_images_valid`; 0 and the other reserved types 6..127 never.
 pub fn payload_valid(type_byte: u8, lsn: Lsn, payload: []const u8) bool {
     assert(payload.len <= payload_bytes_max);
     assert(lsn < lsn_limit);
@@ -108,6 +112,7 @@ pub fn payload_valid(type_byte: u8, lsn: Lsn, payload: []const u8) bool {
     const page_image: u8 = @backingInt(Type.page_image);
     const checkpoint: u8 = @backingInt(Type.checkpoint);
     const commit: u8 = @backingInt(Type.commit);
+    const synced: u8 = @backingInt(Type.synced);
     const page_images: u8 = @backingInt(Type.page_images);
     return switch (type_byte) {
         0 => false,
@@ -115,7 +120,8 @@ pub fn payload_valid(type_byte: u8, lsn: Lsn, payload: []const u8) bool {
         page_image => page_image_valid(payload),
         checkpoint => checkpoint_valid(lsn, payload),
         commit => commit_valid(lsn, payload),
-        5...15 => false,
+        synced => synced_valid(lsn, payload),
+        6...15 => false,
         page_images => page_images_valid(payload),
         17...127 => false,
         128...255 => true,
@@ -175,6 +181,34 @@ fn commit_valid(lsn: Lsn, payload: []const u8) bool {
     if (payload.len != commit_payload_size) return false;
     const first_lsn = get(u64, payload, 0);
     return first_lsn >= lsn_first and first_lsn < lsn;
+}
+
+fn synced_valid(lsn: Lsn, payload: []const u8) bool {
+    assert(payload.len <= payload_bytes_max);
+    assert(lsn >= lsn_first);
+    if (payload.len != synced_payload_size) return false;
+    const durable_lsn = get(u64, payload, 0);
+    return durable_lsn >= lsn_first and durable_lsn < lsn;
+}
+
+/// The 8-byte payload of a `synced` frame (ADR-0003 section 6): `durable_lsn`, the LSN of a frame
+/// that was durable, like every one before it, when this one was written. `encode` requires it
+/// to be below the LSN of the frame it goes into.
+pub fn synced_payload(durable_lsn: Lsn) [synced_payload_size]u8 {
+    assert(durable_lsn >= lsn_first);
+    assert(durable_lsn < lsn_limit);
+    var bytes: [synced_payload_size]u8 = undefined;
+    put(u64, &bytes, 0, durable_lsn);
+    return bytes;
+}
+
+/// The `durable_lsn` of a decoded `synced` frame's payload. Precondition: the payload came from a
+/// decoded `synced` frame (exactly 8 bytes).
+pub fn synced_lsn(payload: []const u8) Lsn {
+    assert(payload.len == synced_payload_size);
+    const durable_lsn = get(u64, payload, 0);
+    assert(durable_lsn >= lsn_first);
+    return durable_lsn;
 }
 
 /// The 8-byte payload of a `commit` frame (ADR-0005 section 8): the group's `first_lsn`, which
@@ -317,4 +351,5 @@ test {
     _ = @import("frame_test.zig"); // Contract tests live in their own files (800-line limit).
     _ = @import("frame_images_test.zig");
     _ = @import("frame_commit_test.zig");
+    _ = @import("frame_synced_test.zig");
 }

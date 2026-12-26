@@ -91,13 +91,22 @@ pub const TailRule = enum {
     /// is damage too. Otherwise the frames from the damaged one on are an unfinished group, a
     /// torn tail.
     commit_frames,
+    /// Only what a sync covered was ever acknowledged, whatever the frames are. The writer says
+    /// in the log how far the last sync got: before the first frame that follows it, it writes a
+    /// `synced` frame. An intact one proves that the frames it names had reached the disk, and
+    /// so that a damaged one among them is damage. Any other damage is a torn tail, also with
+    /// intact frames behind it. No sync is added for that, so this is the rule for a log whose
+    /// caller goes on appending while a sync runs, or syncs only now and then.
+    synced_frames,
 
-    /// True when an intact frame of this type proves that every frame before it was durable.
+    /// True when an intact frame of this type may prove that a damaged frame before it had been
+    /// durable. For a `synced` frame it also takes the LSN in it.
     pub fn proves(self: TailRule, frame_type: frame.Type) bool {
-        assert(@typeInfo(TailRule).@"enum".field_names.len == 2);
+        assert(@typeInfo(TailRule).@"enum".field_names.len == 3);
         return switch (self) {
             .every_frame => true,
             .commit_frames => frame_type == .commit or frame_type == .checkpoint,
+            .synced_frames => frame_type == .synced,
         };
     }
 };

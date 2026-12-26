@@ -147,7 +147,9 @@ All comparisons work unchanged with byte LSNs:
 | 1 | `record` | opaque bytes, `0 ≤ len ≤ payload_bytes_max` |
 | 2 | `page_image` | `page_id: u32` at 17, then the page bytes; `len − 4` must be a valid page size |
 | 3 | `checkpoint` | `redo_lsn: u64`; `len == 8`; `1 ≤ redo_lsn ≤ frame.lsn` |
-| 4–15 | wal layer | reserved (commit marker, continuation) |
+| 4 | `commit` | the last frame of a group (ADR-0005 §8) |
+| 5 | `synced` | `durable_lsn: u64`; `len == 8`; `1 ≤ durable_lsn < frame.lsn` |
+| 6–15 | wal layer | reserved |
 | 16–127 | strata | reserved (B+Tree and LSM logical records) |
 | 128–255 | consumer | opaque, same rules as `record`; saves a tag byte per multiplexed record |
 
@@ -163,8 +165,11 @@ All comparisons work unchanged with byte LSNs:
 checkpoint: pages are flushed after the frame). The field allows a later fuzzy checkpoint
 (`redo_lsn < lsn`) without a format change.
 
-No `padding` type is defined: frames are unaligned and v1 does not recycle segments. No `commit`
-type is defined either: the atomic unit is one frame (§9). Values 4–15 keep both possible.
+**`synced`** says that the frame at `durable_lsn`, and every one before it, was durable when this
+frame was written. Writers use it under one tail rule only (§8). Redo ignores it.
+
+No `padding` type is defined: frames are unaligned and v1 does not recycle segments. Values 6–15
+keep it possible.
 
 ### 7. Frame decode order (`wal/frame.zig`, pure)
 
@@ -176,7 +181,7 @@ type is defined either: the atomic unit is one frame (§9). Values 4–15 keep b
 3. `image.len < 17 + len` → `TornWrite`.
 4. The seeded CRC ≠ the stored `crc` → `ChecksumMismatch`.
 5. The stored `lsn` ≠ `lsn_expected` → `Corrupted`.
-6. `type` is 0 or reserved (4–127), or a type rule from §6 fails → `Corrupted`.
+6. `type` is 0 or reserved, or a type rule from §6 fails → `Corrupted`.
 
 As in ADR-0002 §6, fields are trusted only after the checksum. A bit flip in `type` therefore
 reports `ChecksumMismatch`. A well-checksummed unknown type is a writer bug or a newer format.
@@ -248,6 +253,11 @@ checkpoint (§10).
     types count. It also makes that frame durable before the next one, so one more state counts:
     the damaged frame was such a frame itself (two of its length, LSN and type still say so), and
     an intact frame of any type starts right behind it. `kv.Db` uses this rule.
+  - `synced_frames`: only what a sync covered is acknowledged, whatever the frames are. The
+    writer adds no sync. It says in the log how far the last one got, with a `synced` frame in
+    front of the first frame that follows it (§9). An intact one behind the damage counts iff its
+    `durable_lsn` is at or past the damaged frame. This is the rule for a log whose caller goes on
+    appending while a sync runs, or syncs only now and then: zoltraak's append-only file.
 
   The rule is not stored in the log. It has no default: the wrong one either refuses a log that a
   power cut left whole, or cuts off acknowledged frames.
@@ -281,6 +291,13 @@ that closes it. In return the disk tells the two cases apart. No commit point be
 the group was never acknowledged, and it goes. A commit point behind it: the group had reached
 the disk and was damaged there, and that is reported. One sync for both leaves the two cases byte
 for byte the same (KOZ-65).
+
+**Synced frames.** Under `synced_frames`, `append` first writes a `synced` frame if `durable_lsn`
+has moved since the last one: 25 bytes per sync. It is written after the sync returned, so it can
+only be on the disk if what it names is there too. It needs no sync of its own: until it is on the
+disk, damage to the last synced frames looks like a torn tail, as in Costs. A new segment starts
+without one, because damage in an older segment is always reported. Under `SyncPolicy.none` there
+is none, as nothing is known to be on the disk.
 
 **Failed sync.** A failed `sync` never advances `durable_lsn` and is **never retried**: the
 kernel may already have dropped the dirty pages (fsyncgate). The writer latches the error until
@@ -470,7 +487,7 @@ when `next` crosses the boundary, because a zero tail hides the end until then.
 | Per-frame "durable hint" | Turns a reordered unsynced write into a truncation instead of `Corrupted`, but silently drops a rotted last synced batch. Safety first. |
 | Treat a damaged last group as torn, one sync per group | Same: a rotted acknowledged group is dropped without a word. |
 | A checksum per sector in the commit frame, one sync per group | Tells a sector that never arrived from a rotted one only if the missing one reads as zero, which no device promises. |
-| An "acknowledged" frame written after the sync, never synced | One sync per group, and damage is told apart as soon as that frame reaches the disk by itself. Until then a rotted last group is dropped silently, and a new frame type is needed. An option if the second sync proves too slow. |
+| An "acknowledged" frame written after the sync, never synced, for `kv.Db` | One sync per group, and damage is told apart as soon as that frame reaches the disk by itself. Until then a rotted last group is dropped silently. `synced_frames` is this rule, for logs that cannot pay the second sync; a database file keeps `commit_frames`. |
 
 ## Consequences
 
@@ -490,7 +507,8 @@ table above without a `format_version` bump is rejected on review.
 - Under `every_frame`, a segment can sustain a reordered crash: a later unsynced frame persists
   and an earlier one does not. That state is reported as `Corrupted`, not truncated. It fails
   closed: the cost is availability, never silent loss. A caller that syncs several frames at once
-  avoids it by closing each batch with a `commit` frame under `commit_frames`.
+  avoids it by closing each batch with a `commit` frame under `commit_frames`, or with
+  `synced_frames`.
 - `commit_frames` costs a second sync per group. A lone 100 B put into `kv.Db` drops by about a
   third where a sync takes 60 µs, and by up to half where the sync is all there is. A batch of
   100 does not change measurably.
@@ -498,7 +516,8 @@ table above without a `format_version` bump is rejected on review.
   so it is truncated. This ambiguity is irreducible, and it is limited to the tail: one frame, or
   under `commit_frames` the commit frame of the last group, which takes its group with it. If
   the log goes on behind that commit frame, the loss needs damage to the frames next to it too:
-  its own damage alone is reported.
+  its own damage alone is reported. Under `synced_frames` it is what the last sync covered, until
+  the `synced` frame behind it is on the disk.
 - Records are capped at 1 MiB in v1, and a multi-frame operation is not atomic (Open question 1).
 
 **Per item.**
@@ -508,7 +527,7 @@ table above without a `format_version` bump is rejected on review.
   - LSN ± 1 → `ChecksumMismatch`.
   - A forged CRC with a wrong stored `lsn` → `Corrupted`.
   - `len = payload_bytes_max + 1` → `Corrupted`.
-  - Type 0, 4 or 127; `page_image` with `len − 4 = 3000`; `redo_lsn` of 0 or above `lsn` → each
+  - Type 0, 6 or 127; `page_image` with `len − 4 = 3000`; `redo_lsn` of 0 or above `lsn` → each
     `Corrupted`.
   - Replace the stand-in decoder in `truncation_matrix_test.zig`, with a `corrupted` tally
     bucket: torn cuts may now land in any of the three errors.
