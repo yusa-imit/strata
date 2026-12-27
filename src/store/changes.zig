@@ -163,7 +163,8 @@ pub fn apply_page(tx: *Transaction, io: Io, change: *const Delta) Error!void {
     // A trunk of the free list is sealed while the transaction is open too: `freelist.zig` leaves
     // it so, and verifies it whenever it looks at one.
     if (change.page_type == .free_trunk) {
-        header.encode(edit.bytes, @fromBackingInt(change.id), .{ .page_type = .free_trunk, .lsn = 0 });
+        const fields: header.Header = .{ .page_type = .free_trunk, .lsn = 0 };
+        header.encode(edit.bytes, @fromBackingInt(change.id), fields);
     }
 }
 
