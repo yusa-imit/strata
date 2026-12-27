@@ -80,12 +80,23 @@ pub fn advance(store: *Store, io: Io) Error!void {
     store.stats.write_backs += 1;
 }
 
+/// The way out after a failed sync of the log. If commits do not wait for their sync there is none
+/// but to open the store again: the disk may not have all that a crash in the middle of `finish`
+/// would need.
+pub fn repair(store: *Store, io: Io) Error!void {
+    assert(store.disk.?.failed);
+    assert(store.writing);
+    if (!store.options.is_commit_synced) return error.Failed;
+    return finish(store, io);
+}
+
 /// Writes everything back and makes an end of the log. The way out after a failed sync as well.
 /// `Failed` while somebody reads an older commit.
 pub fn finish(store: *Store, io: Io) Error!void {
     const disk = &store.disk.?;
     assert(!store.handed);
     if (disk.log == null) return;
+    if (disk.failed and !store.options.is_commit_synced) return error.Failed;
     if (reach(store, io) < store.committed) return error.Failed;
     try write_pages(store, io, store.committed);
     assert(store.versions_count(io) == 0);
@@ -99,6 +110,8 @@ pub fn finish(store: *Store, io: Io) Error!void {
 pub fn write_pages(store: *Store, io: Io, upto: Lsn) Error!void {
     const disk = &store.disk.?;
     assert(upto <= store.committed);
+    // While the page file changes it is a mixture, which only the log can make whole again.
+    if (!store.options.is_commit_synced) try disk.sync_log(io);
     var items: std.ArrayList(Item) = .empty;
     defer items.deinit(store.gpa);
 

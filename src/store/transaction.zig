@@ -25,12 +25,14 @@ const Io = std.Io;
 const header = @import("../page/header.zig");
 const freelist = @import("../page/freelist.zig");
 const frame = @import("../wal/frame.zig");
+const changes = @import("changes.zig");
 const disk_mod = @import("disk.zig");
 const errors = @import("errors.zig");
 const Meta = @import("meta.zig").Meta;
 const meta_page = @import("meta.zig");
 const savepoint = @import("savepoint.zig");
 const store_mod = @import("store.zig");
+const stream = @import("stream.zig");
 const write_back = @import("write_back.zig");
 
 const Lsn = frame.Lsn;
@@ -50,6 +52,9 @@ pub const Page = struct {
     pins: u32,
     /// The savepoint it was last changed under; see `savepoint.zig`.
     level: u32,
+    /// It was made out of zeros, perhaps because the last commit does not use it. So what the last
+    /// commit has there says nothing (`changes.zig`).
+    is_blank: bool,
 };
 
 /// A page held for changing.
@@ -217,7 +222,7 @@ pub const Transaction = struct {
     }
 
     /// Page `id` with nothing in it, whatever it was before, held.
-    fn blank(self: *Transaction, io: Io, id: u32) Error!Edit {
+    pub fn blank(self: *Transaction, io: Io, id: u32) Error!Edit {
         assert(id >= 1);
         if (self.pages.getPtr(id)) |page| {
             try self.points.before_change(self, id, page);
@@ -225,6 +230,7 @@ pub const Transaction = struct {
         } else _ = try self.add(io, id);
         const edit = self.pin(id);
         @memset(edit.bytes, 0);
+        self.pages.getPtr(id).?.is_blank = true;
         assert(edit.id == id);
         return edit;
     }
@@ -243,8 +249,14 @@ pub const Transaction = struct {
         assert(self.pages.get(id) == null);
         try self.make_room(io);
         try self.pages.ensureUnusedCapacity(self.store.gpa, 1);
-        var page: Page = .{ .bytes = &.{}, .at = 0, .dirty = true, .pins = 0, .level = 0 };
-        page.level = self.points.level();
+        var page: Page = .{
+            .bytes = &.{},
+            .at = 0,
+            .dirty = true,
+            .pins = 0,
+            .level = self.points.level(),
+            .is_blank = false,
+        };
         try self.give_bytes(&page);
         errdefer self.drop_bytes(&page);
 
@@ -346,10 +358,54 @@ pub const Transaction = struct {
         }
     }
 
+    /// Bytes that go with this commit, and stay until a later one has others: `Snapshot.note`.
+    pub fn note_set(self: *Transaction, note: meta_page.Note) void {
+        assert(self.state == .open);
+        assert(self.meta.page_count >= meta_page.page_count_min);
+        self.meta.note = note;
+    }
+
+    /// Appends to `out` what this transaction has changed until now, but for the note, for
+    /// `apply_changes` in a store with the same content. Nothing may be held. Returns false and
+    /// appends nothing if nothing has changed. `ChangesTooLong` for more than `bytes_max`, and
+    /// then `out` has some of it.
+    pub fn write_changes(
+        self: *Transaction,
+        io: Io,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        bytes_max: usize,
+    ) changes.WriteError!bool {
+        assert(self.state == .open);
+        assert(bytes_max >= 1);
+        return changes.write(self, io, gpa, out, bytes_max);
+    }
+
+    /// Makes the changes that `write_changes` has written, in a transaction that has made none.
+    /// `Corrupted` if this store did not have the same content before. After an error only
+    /// `rollback` is left.
+    pub fn apply_changes(self: *Transaction, io: Io, bytes: []const u8) Error!void {
+        assert(self.state == .open);
+        assert(self.pages.count() == 0);
+        errdefer self.state = .failed;
+        return changes.apply(self, io, bytes);
+    }
+
+    /// Makes this store what `Snapshot.write_to` has written of another one, the note included, in
+    /// a transaction that has changed nothing. Who reads the last commit goes on reading it. After
+    /// an error only `rollback` is left.
+    pub fn replace_all(self: *Transaction, io: Io, source: *Io.Reader) stream.ReadError!void {
+        assert(self.state == .open);
+        assert(self.pages.count() == 0);
+        errdefer self.state = .failed;
+        return stream.read(self, io, source);
+    }
+
     /// Makes the changes durable and visible, all or none, and ends the transaction. Nothing may be
     /// held. On error nobody sees them and the transaction still has to be rolled back. After any
     /// error but `NoSpaceLeft` and `OutOfMemory` a crash before the next `begin_write` that
-    /// succeeds may still bring them back, because the disk did not say what it has.
+    /// succeeds may still bring them back, because the disk did not say what it has. With
+    /// `Options.is_commit_synced` off they are durable only after `Store.sync`.
     pub fn commit(self: *Transaction, io: Io) Error!void {
         if (self.state != .open) return error.Failed;
         const before = io.swapCancelProtection(.blocked);

@@ -3,7 +3,8 @@
 //! allocates and frees, and a reader sees the counts of its own snapshot.
 //!
 //! Layout after the page header, little-endian: `page_count u32` at 24, `free_head u32` at 28 (0
-//! for none), `free_count u32` at 32, the pages on the free list with its trunks; zeros from 36 on.
+//! for none), `free_count u32` at 32, the pages on the free list with its trunks; at 36 the note of
+//! the caller (ADR-0007 section 1); zeros from 68 on.
 //! Invariants: `page_count >= 2`; `free_head < page_count`; `free_head == 0` iff `free_count == 0`.
 //! Allocation: none. Bad bytes are `Corrupted`; the checksum is the business of whoever read them.
 
@@ -20,7 +21,12 @@ pub const page_count_min: u32 = 2;
 const offset_page_count: u32 = 24;
 const offset_free_head: u32 = 28;
 const offset_free_count: u32 = 32;
-const offset_end: u32 = 36;
+const offset_note: u32 = 36;
+const offset_end: u32 = offset_note + note_size;
+
+/// Bytes that a commit takes along for the caller.
+pub const note_size: u32 = 32;
+pub const Note = [note_size]u8;
 
 comptime {
     assert(offset_page_count == header.header_size);
@@ -31,19 +37,43 @@ pub const Meta = struct {
     page_count: u32,
     free_head: ?header.Id,
     free_count: u32,
+    note: Note = @splat(0),
 
     /// What a new store has: this page and the file header.
     pub const initial: Meta = .{ .page_count = page_count_min, .free_head = null, .free_count = 0 };
+
+    /// The numbers as they are written. `Corrupted` if they contradict each other.
+    pub fn of(page_count: u32, first: u32, free_count: u32, note: Note) error{Corrupted}!Meta {
+        comptime assert(@backingInt(id) < page_count_min);
+        if (page_count < page_count_min) return error.Corrupted;
+        if (first >= page_count or first == @backingInt(id)) return error.Corrupted;
+        if (free_count > page_count - page_count_min) return error.Corrupted;
+        if ((first == 0) != (free_count == 0)) return error.Corrupted;
+        return .{
+            .page_count = page_count,
+            .free_head = if (first == 0) null else @fromBackingInt(first),
+            .free_count = free_count,
+            .note = note,
+        };
+    }
+
+    /// `free_head` as it is written.
+    pub fn head(self: Meta) u32 {
+        const first = self.free_head orelse return 0;
+        assert(@backingInt(first) >= page_count_min);
+        assert(self.free_count >= 1);
+        return @backingInt(first);
+    }
 
     /// Writes the payload into `page`; the caller stamps the header.
     pub fn encode(self: Meta, page: []u8) void {
         assert(self.page_count >= page_count_min);
         assert((self.free_head == null) == (self.free_count == 0));
         @memset(page[header.header_size..], 0);
-        const head: u32 = if (self.free_head) |head| @backingInt(head) else 0;
         std.mem.writeInt(u32, page[offset_page_count..][0..4], self.page_count, .little);
-        std.mem.writeInt(u32, page[offset_free_head..][0..4], head, .little);
+        std.mem.writeInt(u32, page[offset_free_head..][0..4], self.head(), .little);
         std.mem.writeInt(u32, page[offset_free_count..][0..4], self.free_count, .little);
+        page[offset_note..][0..note_size].* = self.note;
     }
 
     /// Reads the payload of `page`, whose header was decoded.
@@ -51,25 +81,25 @@ pub const Meta = struct {
         assert(page.len >= header.page_size_min);
         assert(page.len <= header.page_size_max);
         if (header.peek(page).page_type != .store_meta) return error.Corrupted;
-        const page_count = std.mem.readInt(u32, page[offset_page_count..][0..4], .little);
-        const head = std.mem.readInt(u32, page[offset_free_head..][0..4], .little);
-        const free_count = std.mem.readInt(u32, page[offset_free_count..][0..4], .little);
-        if (page_count < page_count_min) return error.Corrupted;
-        if (head >= page_count or head == @backingInt(id)) return error.Corrupted;
-        if (free_count > page_count - page_count_min) return error.Corrupted;
-        if ((head == 0) != (free_count == 0)) return error.Corrupted;
+        assert(offset_end <= page.len);
         if (!std.mem.allEqual(u8, page[offset_end..], 0)) return error.Corrupted;
-        return .{
-            .page_count = page_count,
-            .free_head = if (head == 0) null else @fromBackingInt(head),
-            .free_count = free_count,
-        };
+        return .of(
+            std.mem.readInt(u32, page[offset_page_count..][0..4], .little),
+            std.mem.readInt(u32, page[offset_free_head..][0..4], .little),
+            std.mem.readInt(u32, page[offset_free_count..][0..4], .little),
+            page[offset_note..][0..note_size].*,
+        );
     }
 };
 
 test "meta: what was written is read, and nothing else" {
     var page: [512]u8 = @splat(0);
-    const meta: Meta = .{ .page_count = 9, .free_head = @fromBackingInt(4), .free_count = 3 };
+    const meta: Meta = .{
+        .page_count = 9,
+        .free_head = @fromBackingInt(4),
+        .free_count = 3,
+        .note = @splat('n'),
+    };
     meta.encode(&page);
     header.encode(&page, id, .{ .page_type = .store_meta, .lsn = 1 });
     try std.testing.expectEqual(meta, try Meta.decode(&page));

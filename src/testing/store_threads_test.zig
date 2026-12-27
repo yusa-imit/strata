@@ -26,6 +26,9 @@ const Shared = struct {
     /// The number of commits in each group, changed by whoever has the turn.
     numbers: [groups]std.atomic.Value(u64),
     is_done: std.atomic.Value(bool),
+    /// Those who have read at least once. The writers wait for them, or they could be through
+    /// before anybody has begun.
+    begun_count: std.atomic.Value(u32) = .init(0),
 };
 
 fn write(shared: *Shared, seed: u64) !void {
@@ -60,6 +63,7 @@ fn read(shared: *Shared, seed: u64) !u64 {
     assert(seed != 0);
     var seen: [groups]u64 = @splat(0);
     var count: u64 = 0;
+    errdefer if (count == 0) assert(shared.begun_count.fetchAdd(1, .release) < readers);
     while (!shared.is_done.load(.monotonic)) {
         var snapshot = try shared.store.begin_read(io);
         defer snapshot.end(io);
@@ -74,6 +78,7 @@ fn read(shared: *Shared, seed: u64) !u64 {
             }
         }
         count += 1;
+        if (count == 1) _ = shared.begun_count.fetchAdd(1, .release);
     }
     assert(count <= std.math.maxInt(u64));
     return count;
@@ -90,6 +95,9 @@ fn run(shared: *Shared) !void {
     try tx.commit(io);
     var reading: [readers]Io.Future(@typeInfo(@TypeOf(read)).@"fn".return_type.?) = undefined;
     for (&reading, 1..) |*future, seed| future.* = try io.concurrent(read, .{ shared, seed });
+    while (shared.begun_count.load(.acquire) < readers) {
+        try io.sleep(.fromMicroseconds(100), .awake);
+    }
     var writing: [writers]Io.Future(@typeInfo(@TypeOf(write)).@"fn".return_type.?) = undefined;
     for (&writing, 100..) |*future, seed| future.* = try io.concurrent(write, .{ shared, seed });
     var failure: ?anyerror = null;
@@ -117,6 +125,7 @@ test "store threads: readers see whole commits while others write, on a disk" {
     defer gpa.destroy(shared);
 
     shared.numbers = @splat(.init(0));
+    shared.begun_count = .init(0);
     shared.is_done = .init(false);
     try shared.store.open(io, gpa, tmp.dir, fixtures.name, fixtures.small);
     defer shared.store.close(io);
@@ -127,11 +136,46 @@ test "store threads: readers see whole commits while others write, on a disk" {
     try testing.expectEqual(null, shared.store.stats.write_back_error);
 }
 
+/// Syncs again and again. Whatever had been committed before is then no part of what is pending.
+fn sync(shared: *Shared) !u64 {
+    var count: u64 = 0;
+    while (!shared.is_done.load(.monotonic)) : (count += 1) try shared.store.sync(io);
+    assert(count <= std.math.maxInt(u64));
+    assert(shared.store.disk != null);
+    return count;
+}
+
+test "store threads: one syncs while others commit without a sync" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const shared = try gpa.create(Shared);
+    defer gpa.destroy(shared);
+
+    shared.numbers = @splat(.init(0));
+    shared.begun_count = .init(0);
+    shared.is_done = .init(false);
+    var options = fixtures.small;
+    options.sync_policy = .fsync;
+    options.is_commit_synced = false;
+    try shared.store.open(io, gpa, tmp.dir, fixtures.name, options);
+    defer shared.store.close(io);
+
+    var syncing = try io.concurrent(sync, .{shared});
+    const result = run(shared);
+    shared.is_done.store(true, .monotonic);
+    try testing.expect(try syncing.await(io) > 0);
+    try result;
+    try testing.expect(shared.store.stats.write_backs > 0);
+    try testing.expectEqual(null, shared.store.stats.write_back_error);
+}
+
 test "store threads: readers see whole commits while others write, in memory" {
     const shared = try gpa.create(Shared);
     defer gpa.destroy(shared);
 
     shared.numbers = @splat(.init(0));
+    shared.begun_count = .init(0);
     shared.is_done = .init(false);
     try shared.store.open_memory(gpa, fixtures.small);
     defer shared.store.close(io);

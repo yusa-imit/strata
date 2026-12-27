@@ -16,6 +16,14 @@ All notable changes to this project are documented in this file. The format foll
   `begin_write`. There is a store without a disk as well (`open_memory`). `Snapshot.copy_to` makes a
   backup while others read and write, and `Snapshot.counts` says how many pages there are and how
   many are free.
+- What another store needs to have the same pages (ADR-0007): `Transaction.write_changes` tells what a
+  transaction has changed, a few hundred bytes for one row, and `apply_changes` does the same
+  elsewhere, or says `Corrupted` if that store was not the same before. `Snapshot.write_to` and
+  `Transaction.replace_all` carry over all of it. `Transaction.note_set` puts 32 bytes of the caller
+  into a commit.
+- `store.Options.is_commit_synced`: without it a commit does not wait for the disk, for a caller that
+  has the changes in a log of its own. `Store.sync` makes durable what has been committed, beside
+  whoever writes. After a power cut the store is as some commit since the last sync made it.
 - File header field `log_start_lsn` at offset 48 (ADR-0002 section 5), 0 in every file but a store's,
   and page type 3, `store_meta`. The format version stays 1, and `kv` files keep their bytes.
 - `wal.Writer.Options.start_lsn`, `PageManager.create_unfinished`, `detach_log`, `sync_again` and
