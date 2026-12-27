@@ -17,16 +17,21 @@ pub const transaction = @import("store/transaction.zig");
 pub const Transaction = transaction.Transaction;
 pub const Edit = transaction.Edit;
 
+pub const Note = store.Note;
+
 pub const page_header_size = store.page_header_size;
 pub const page_id_first = store.page_id_first;
 pub const page_type_min = store.page_type_min;
 
 test {
+    _ = @import("store/changes.zig");
+    _ = @import("store/delta.zig");
     _ = @import("store/errors.zig");
     _ = @import("store/frames.zig");
     _ = @import("store/meta.zig");
     _ = @import("store/shard.zig");
     _ = @import("store/snapshots.zig");
+    _ = @import("store/stream.zig");
     _ = @import("store/versions.zig");
     _ = store;
     _ = transaction;

@@ -102,7 +102,7 @@ fn log_start(io: Io, lsn: Lsn) error{LsnExhausted}!Lsn {
 }
 
 /// The pages that the list names. Its trunks are pages as any other and are copied.
-fn free_pages(snapshot: *const Snapshot, io: Io, meta: Meta) Error!FreeSet {
+pub fn free_pages(snapshot: *const Snapshot, io: Io, meta: Meta) Error!FreeSet {
     const gpa = snapshot.store.gpa;
     assert(meta.free_count < meta.page_count);
     var is_free: FreeSet = try .initEmpty(gpa, meta.page_count);

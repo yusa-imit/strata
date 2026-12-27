@@ -143,6 +143,8 @@ pub fn open(
         .failed = false,
         .is_page0_sure = false,
         .lock = .init,
+        .log_use = .init,
+        .is_commit_synced = options.is_commit_synced,
         .files = .empty,
         .page_end = pages.page_count,
     };

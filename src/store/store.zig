@@ -9,7 +9,8 @@
 //! The parts: `transaction.zig` is the writer, `savepoint.zig` its way back to a point in between;
 //! `disk.zig` has the page file, the log and the order of syncs; `shard.zig` with `versions.zig`
 //! and `frames.zig`, and `snapshots.zig`, are what is in memory; `open.zig` creates, opens and
-//! recovers; `copy.zig` makes backups. A store in memory has no disk; all else is the same.
+//! recovers; `copy.zig` makes backups; `changes.zig` with `delta.zig`, and `stream.zig`, make
+//! another store the same (ADR-0007). A store in memory has no disk; all else is the same.
 //!
 //! Thread-safety: every public call here may come from any thread. `mutex` guards `snapshots`,
 //! `committed` and the turn, each shard has a lock for its pages, and no call holds a lock while it
@@ -34,6 +35,7 @@ const meta_page = @import("meta.zig");
 const open_mod = @import("open.zig");
 const Shard = @import("shard.zig").Shard;
 const Snapshots = @import("snapshots.zig").Snapshots;
+const stream = @import("stream.zig");
 const Transaction = @import("transaction.zig").Transaction;
 const write_back = @import("write_back.zig");
 
@@ -46,6 +48,8 @@ pub const page_header_size: u32 = header.header_size;
 pub const page_id_first: u32 = meta_page.page_count_min;
 /// Types that a caller may give its pages.
 pub const page_type_min: u8 = 128;
+/// Bytes that a commit takes along for the caller, `Transaction.note_set`.
+pub const Note = meta_page.Note;
 
 pub const Options = struct {
     /// Of a new store; one that is there keeps its own, which `Store.page_size` tells.
@@ -62,6 +66,10 @@ pub const Options = struct {
     write_back_bytes: u64,
     /// Size of the pieces the log is in.
     log_segment_bytes_max: u64,
+    /// Whether a commit waits until it is on the disk. Without, it is there once `Store.sync` has
+    /// returned, and a power cut before that leaves the store as some commit since the last sync
+    /// made it (ADR-0007 section 4). For a caller that has the changes in a log of its own.
+    is_commit_synced: bool = true,
     /// Create the page file if it is not there.
     create: bool = true,
     /// Where the log of a new store begins; 0 for a random place, which tells the logs of two
@@ -167,6 +175,22 @@ pub const Snapshot = struct {
         assert(name.len >= 1);
         assert(self.lsn < frame.lsn_limit);
         return copy.copy(self, io, dir, name, sync_policy);
+    }
+
+    /// The bytes that the last commit with `Transaction.note_set` had, or zeros.
+    pub fn note(self: *const Snapshot, io: Io) Error!meta_page.Note {
+        assert(self.lsn < frame.lsn_limit);
+        const meta = try self.read_meta(io);
+        assert(meta.page_count >= meta_page.page_count_min);
+        return meta.note;
+    }
+
+    /// Writes this commit into `out`, for `Transaction.replace_all` of another store with the same
+    /// page size, while others read and write here.
+    pub fn write_to(self: *const Snapshot, io: Io, out: *Io.Writer) stream.WriteError!void {
+        assert(self.lsn < frame.lsn_limit);
+        assert(self.store.page_size >= header.page_size_min);
+        return stream.write(self, io, out);
     }
 
     /// True while nothing has been committed since.
@@ -309,7 +333,7 @@ pub const Store = struct {
 
         if (self.disk) |*disk| {
             // A sync has failed: before anything new is written, the old has to be safe.
-            if (disk.failed) try write_back.finish(self, io);
+            if (disk.failed) try write_back.repair(self, io);
         }
         try target.begin(io, self);
         assert(self.writing);
@@ -324,9 +348,28 @@ pub const Store = struct {
         defer _ = io.swapCancelProtection(before);
 
         const disk = if (self.disk) |*disk| disk else return;
-        if (disk.failed) return write_back.finish(self, io);
+        if (disk.failed) return write_back.repair(self, io);
         try write_back.advance(self, io);
         assert(!disk.failed);
+    }
+
+    /// Every commit that was there when this was called is on the disk when it returns. Others may
+    /// read and write meanwhile, and nobody waits for the turn.
+    pub fn sync(self: *Store, io: Io) Error!void {
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        const disk = if (self.disk) |*disk| disk else return;
+        // While it is held the log stays.
+        disk.log_use.lockUncancelable(io);
+        defer disk.log_use.unlock(io);
+
+        self.mutex.lockUncancelable(io);
+        const committed = self.committed;
+        self.mutex.unlock(io);
+        assert(committed >= frame.lsn_first);
+        assert(committed < frame.lsn_limit);
+        try disk.sync_commits(io, committed);
     }
 
     fn take_turn(self: *Store, io: Io, timeout: Io.Timeout) Error!void {

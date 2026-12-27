@@ -26,7 +26,8 @@
 //! Synced frames: under `TailRule.synced_frames` the log says how far it is durable: before the
 //! first frame that follows a sync, `append` writes a `synced` frame with `durable_lsn`. It takes
 //! an LSN of its own, so the frame asked for may not start at the old `next_lsn`; `settle` writes
-//! it early, for a caller that needs the LSN before. No sync is added. A segment starts without
+//! it early, for a caller that needs the LSN before and goes on with `append_parts_settled`. No
+//! sync is added. A segment starts without
 //! one, because the reader knows that every older segment was durable; under `SyncPolicy.none`
 //! there is none at all, as nothing is known to be on the disk.
 //! Failures: a failed sync sets `failed`, and every later `append`, `sync` and `commit` returns
@@ -365,6 +366,35 @@ pub const Writer = struct {
         frame_type: frame.Type,
         parts: []const []const u8,
     ) AppendError!Lsn {
+        assert(self.next_lsn < frame.lsn_limit);
+        const lsn = try self.append_frame(io, frame_type, parts, .settle);
+        assert(lsn == self.last_lsn);
+        return lsn;
+    }
+
+    /// `append_parts` for a frame that has its own LSN in it. The caller has called `settle` just
+    /// before and taken `next_lsn`, and there it goes, though a sync of somebody else may have
+    /// ended since. The next frame tells of that one.
+    pub fn append_parts_settled(
+        self: *Writer,
+        io: Io,
+        frame_type: frame.Type,
+        parts: []const []const u8,
+    ) AppendError!Lsn {
+        const expected = self.next_lsn;
+        const lsn = try self.append_frame(io, frame_type, parts, .is_settled);
+        assert(lsn == expected);
+        assert(lsn == self.last_lsn);
+        return lsn;
+    }
+
+    fn append_frame(
+        self: *Writer,
+        io: Io,
+        frame_type: frame.Type,
+        parts: []const []const u8,
+        settling: enum { settle, is_settled },
+    ) AppendError!Lsn {
         assert(self.buf.len == frame.frame_bytes_max);
         assert(self.next_lsn < frame.lsn_limit);
         if (self.is_stuck()) return error.Failed;
@@ -385,12 +415,13 @@ pub const Writer = struct {
         if (!frame.payload_valid(@backingInt(frame_type), self.next_lsn, payload)) {
             return error.InvalidFrame;
         }
-        const more: u32 = if (self.is_settled()) 0 else frame.synced_size;
+        const more: u32 =
+            if (settling == .is_settled or self.is_settled()) 0 else frame.synced_size;
         if (self.next_lsn + total + more >= frame.lsn_limit) return error.LsnExhausted;
         const full = self.offset + total + more > self.options.segment_bytes_max;
         if (full and self.offset > segment.segment_header_size) try self.rotate(io);
         try self.sync_before(io, frame_type);
-        try self.settle(io); // Writes nothing after a rotation.
+        if (settling == .settle) try self.settle(io); // Writes nothing after a rotation.
 
         const lsn = self.next_lsn;
         const used = frame.seal(self.buf, lsn, frame_type, payload_len);

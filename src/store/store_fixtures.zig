@@ -12,6 +12,8 @@ pub const Transaction = @import("transaction.zig").Transaction;
 pub const Store = store_mod.Store;
 pub const Snapshot = store_mod.Snapshot;
 pub const Counts = store_mod.Counts;
+pub const Note = store_mod.Note;
+pub const page_header_size = store_mod.page_header_size;
 pub const page_id_first = store_mod.page_id_first;
 pub const Options = store_mod.Options;
 pub const name = "test.db";
@@ -103,6 +105,16 @@ pub fn see(snapshot: *const Snapshot, io: Io, id: u32) !u64 {
     assert(view.bytes.len == snapshot.store.page_size);
     assert(view.id == id);
     return value_of(view.bytes);
+}
+
+/// The first number on page `id`, whoever has written it.
+pub fn peek(snapshot: *const Snapshot, io: Io, id: u32) !u64 {
+    const view = try snapshot.read(io, id);
+    defer snapshot.release(io, view);
+
+    assert(view.bytes.len == snapshot.store.page_size);
+    assert(view.id == id);
+    return std.mem.readInt(u64, view.bytes[store_mod.page_header_size..][0..8], .little);
 }
 
 /// What the last commit has on page `id`.

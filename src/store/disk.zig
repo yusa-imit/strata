@@ -82,6 +82,11 @@ pub const Disk = struct {
     /// as it was before, if the sync of the process before has failed.
     is_page0_sure: bool,
     lock: Io.Mutex,
+    /// Held by whoever syncs the log without having the turn, and by whoever makes an end of it or
+    /// a new one. Before `lock`, if both are.
+    log_use: Io.Mutex,
+    /// Whether `append_commit` syncs.
+    is_commit_synced: bool,
     files: LogFiles,
     /// Pages that the page file has room for; `pages.page_count` for readers.
     page_end: u32,
@@ -146,7 +151,9 @@ pub const Disk = struct {
         // Before an old log goes: page 0 may name it on the disk.
         if (!self.is_page0_sure) try self.detach(io, start_lsn);
         const log = try self.create_log(io, gpa, start_lsn);
+        self.log_use.lockUncancelable(io);
         self.log = log;
+        self.log_use.unlock(io);
         self.needed_from = start_lsn;
         // From here on page 0 may name the log, whether it says so or not.
         errdefer self.failed = true;
@@ -239,16 +246,17 @@ pub const Disk = struct {
             parts[1 + 2 * position] = &ids[position];
             parts[2 + 2 * position] = image.bytes;
         }
-        const appended = log.writer.append_parts(io, .page_images, parts[0 .. 1 + 2 * count]);
+        const all = parts[0 .. 1 + 2 * count];
+        const appended = log.writer.append_parts_settled(io, .page_images, all);
         const actual_lsn = self.note_failure(appended) catch |err| return map(err);
-        assert(actual_lsn == lsn); // `settle` came first, and a new segment does not change it.
+        assert(actual_lsn == lsn); // Not even a new segment changes it.
         try self.note_segment(io, gpa, log);
         return .{ .lsn = lsn, .count = count };
     }
 
     /// Commits all images since `first_lsn`, the LSN of the first frame with one, and returns the
-    /// LSN of the commit once it is durable. After an error the commit has not happened, but only
-    /// once `failed` is false again: until then a crash may bring it back.
+    /// LSN of the commit, once it is durable if `is_commit_synced`. After an error the commit has
+    /// not happened, but only once `failed` is false again: until then a crash may bring it back.
     pub fn append_commit(self: *Disk, io: Io, gpa: Allocator, first_lsn: Lsn) Error!Lsn {
         assert(first_lsn >= self.needed_from);
         assert(!self.failed);
@@ -263,8 +271,26 @@ pub const Disk = struct {
         errdefer self.failed = true;
 
         try self.note_segment(io, gpa, log);
-        log.writer.sync(io) catch |err| return map(err);
+        if (self.is_commit_synced) log.writer.sync(io) catch |err| return map(err);
         return lsn;
+    }
+
+    /// Everything in the log is durable, or `failed` is true.
+    pub fn sync_log(self: *Disk, io: Io) Error!void {
+        assert(!self.failed);
+        const log = self.log orelse return; // `open` has synced the one that it writes back.
+        assert(self.needed_from <= log.writer.next_lsn);
+        self.note_failure(log.writer.sync(io)) catch |err| return map(err);
+    }
+
+    /// The commit at `lsn` and those before it are durable. For anyone who holds `log_use`: it runs
+    /// beside the one who has the turn.
+    pub fn sync_commits(self: *Disk, io: Io, lsn: Lsn) Error!void {
+        assert(lsn >= frame.lsn_first);
+        const log = self.log orelse return; // The page file has them.
+        // They were in the log before this one, of which the page file has all.
+        if (lsn > @atomicLoad(Lsn, &log.writer.last_lsn, .acquire)) return;
+        log.writer.commit(io, lsn) catch |err| return map(err);
     }
 
     /// Passes `result` on, and remembers it when the writer has failed for good.
@@ -339,10 +365,14 @@ pub const Disk = struct {
         const start_lsn = @max(log.writer.next_lsn + 1, self.pages.log_start_lsn);
         try self.detach(io, start_lsn);
         self.forget(io, null);
-        log.writer.deinit(io, gpa);
         const dir = log.dir;
-        gpa.destroy(log);
-        self.log = null;
+        {
+            self.log_use.lockUncancelable(io);
+            defer self.log_use.unlock(io);
+            log.writer.deinit(io, gpa);
+            gpa.destroy(log);
+            self.log = null;
+        }
         self.failed = false;
         self.delete_log(io, dir);
         self.check_invariants();
