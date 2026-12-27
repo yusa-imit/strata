@@ -235,10 +235,32 @@ pub const Disk = struct {
         });
     }
 
-    /// `adopt` of `dir` and of the directories in it, which hold only files.
+    /// `adopt` of `dir` and of all directories in it, however deep.
     pub fn adopt_tree(self: *Disk, io: Io, dir: Io.Dir, path: []const u8) AdoptError!void {
-        const parent: u32 = @intCast(self.directories.items.len);
+        const first: u32 = @intCast(self.directories.items.len);
         try self.adopt(io, dir, path);
+        for (first..first + adopt_entries_max) |parent| {
+            if (parent == self.directories.items.len) break;
+            try self.adopt_children(io, dir, path.len, @intCast(parent));
+        } else return error.InputOutput; // Not a directory this model is meant for.
+        assert(self.directories.items.len > first);
+    }
+
+    /// Adopts the directories in the one with the index `parent`, whose path begins with that of
+    /// `top`, which is `top_len` long.
+    fn adopt_children(
+        self: *Disk,
+        io: Io,
+        top: Io.Dir,
+        top_len: usize,
+        parent: u32,
+    ) AdoptError!void {
+        const path = self.directories.items[parent].path;
+        assert(path.len >= top_len);
+        const relative = if (path.len == top_len) "." else path.slice()[top_len + 1 ..];
+        var dir = top.openDir(io, relative, .{ .iterate = true }) catch return error.InputOutput;
+        defer dir.close(io);
+
         var it = dir.iterate();
         for (0..adopt_entries_max) |_| {
             const entry = (it.next(io) catch return error.InputOutput) orelse break;
@@ -249,8 +271,9 @@ pub const Disk = struct {
             defer sub.close(io);
 
             const child: u32 = @intCast(self.directories.items.len);
-            const sub_path = join(path, entry.name);
+            const sub_path = join(path.slice(), entry.name);
             try self.adopt(io, sub, sub_path.slice());
+            assert(self.directories.items.len == child + 1);
             self.directories.items[child].parent = parent;
             try self.names.append(self.gpa, .{
                 .directory = parent,
@@ -263,7 +286,6 @@ pub const Disk = struct {
                 .id = self.next_id(),
             });
         } else return error.InputOutput; // Not a directory this model is meant for.
-        assert(self.directories.items.len > parent);
     }
 
     /// Counts one change that is about to happen; false when the power is already off, and then

@@ -266,6 +266,35 @@ test "power_cut: a file has its old name or its new one" {
     try testing.expectError(error.FileNotFound, after.statFile(io, "from", .{}));
 }
 
+test "power_cut: a tree is adopted as deep as it goes" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var deep = try case.live.createDirPathOpen(io, "a/b", .{});
+    defer deep.close(io);
+
+    const bytes: [sector]u8 = @splat('d');
+    try deep.writeFile(io, .{ .sub_path = "deep", .data = &bytes });
+    try case.live.createDir(io, "c", .default_dir);
+    try case.disk.adopt_tree(io, case.live, "data");
+    try testing.expectEqual(4, case.disk.directories.items.len);
+
+    const wrapped = case.fio.io();
+    try deep.deleteFile(wrapped, "deep");
+    try case.live.deleteDir(wrapped, "c");
+    var before = try case.outcome("before", .everything);
+    defer before.close(io);
+
+    try expect_sectors(before, "a/b/deep", "d");
+    try before.access(io, "c", .{});
+    var after = try case.outcome("after", .nothing);
+    defer after.close(io);
+
+    try after.access(io, "a/b", .{});
+    try testing.expectError(error.FileNotFound, after.access(io, "a/b/deep", .{}));
+    try testing.expectError(error.FileNotFound, after.access(io, "c", .{}));
+}
+
 test "power_cut: a file that is made anew may have what it had before" {
     var case: Case = undefined;
     try case.init();
