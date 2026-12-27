@@ -7,7 +7,9 @@
 
 const std = @import("std");
 
-pub const version = std.SemanticVersion{ .major = 0, .minor = 3, .patch = 0 };
+/// From `build.zig.zon`, so that the two cannot differ.
+pub const version = std.SemanticVersion.parse(@import("build_options").version) catch
+    @compileError("build.zig.zon has no valid semantic version");
 
 pub const codec = @import("codec.zig");
 pub const file = @import("file.zig");

@@ -7,6 +7,22 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+Two consumers use it now: silica keeps its databases in a `store`, and zoltraak and synod keep their
+logs in a `wal`. The formats of pages, logs and trees are those of v0.6.0 with additions, so files of
+v0.6.0 open. v0.6.0 cannot read files that use the new parts.
+
+### Breaking
+- **Zig 0.17.1** is required (was 0.16.0). A project on Zig 0.16 stays on v0.6.0.
+- `wal.segment.Options` and `wal.writer.Options` have a new field without a default, `tail_rule`.
+  `.every_frame` keeps the behaviour of v0.6.0.
+- `PageManager.allocate` and `ensure_page_count` no longer write page 0; the next `sync` (or
+  `close`) names the new pages. `AllocateError` and `FreeError` include the sync errors. A failed
+  sync is final for the `PageManager`.
+- `Tree.insert` and `Tree.delete` with a writer attached assert that the pool's WAL gate is on.
+- `kv.Error` no longer has `NotImplemented`.
+
 ### Added
 - `store.Store`: pages that change in transactions, for consumers with data structures of their own,
   such as an SQL database (ADR-0006). A `Snapshot` sees one commit from beginning to end and never
@@ -24,110 +40,47 @@ All notable changes to this project are documented in this file. The format foll
 - `store.Options.is_commit_synced`: without it a commit does not wait for the disk, for a caller that
   has the changes in a log of its own. `Store.sync` makes durable what has been committed, beside
   whoever writes. After a power cut the store is as some commit since the last sync made it.
-- File header field `log_start_lsn` at offset 48 (ADR-0002 section 5), 0 in every file but a store's,
-  and page type 3, `store_meta`. The format version stays 1, and `kv` files keep their bytes.
-- `wal.Writer.Options.start_lsn`, `PageManager.create_unfinished`, `detach_log`, `sync_again` and
-  `write_image`, and `freelist.is_full`, which `store` is built on.
-- `testing.power_cut` models directories that are created and deleted, files that are renamed or made
-  anew, and a failed sync, which loses
-  for good what the file had not synced. `FaultIo` forwards what a store calls.
-- `kv.Db.free_list_state`: whether `open` found the free list sound, rebuilt it, or had to give it
-  up because the tree is damaged as well (`page/freelist_repair.zig`, ADR-0002 section 7).
-- `TailRule.synced_frames` and the WAL frame `synced` (type 5): the rule for a log that is synced
-  now and then, or while its caller goes on appending. After a sync the writer notes in the log how
-  far it got, so a reader tells a tail that a power cut has torn from damage, at one sync per
-  commit where `commit_frames` needs two (ADR-0003 sections 8 and 9). `Writer.settle` writes the
-  note early.
-- `Writer.commit` may overlap an `append`, so one thread goes on writing while others wait for the
-  disk. `Writer.durable` reads how far the log is durable from any thread.
+- `kv.Db`, a key-value engine in a directory (ADR-0005): `open`, `put`, `get`, `delete`, `scan`,
+  `checkpoint`, `close`, and `kv.WriteBatch` for changes that belong together. A write returns when it
+  is durable per `SyncPolicy`. After a crash, `open` has every write that returned, and none in part.
+  `Db.free_list_state` says whether it had to rebuild the free list.
 - A log can stand alone, without a page file, and still let go of its past: `Reclaim.checkpoint`
   names in the log the frame at which a replay starts, and deletes the segments before it.
   `Writer.start_segment` makes room for that and `Recovery.find_start` finds the start again. The
   same steps repair a log after a failed sync without reopening it (ADR-0003 section 10).
+- `TailRule`, how a reader tells a tail that a power cut has torn from damage. `.synced_frames` is for a
+  log that is synced now and then, or while its caller goes on appending: after a sync the writer
+  notes in the log how far it got (WAL frame `synced`, type 5), and `Writer.settle` writes the note
+  early. `.commit_frames` is for a log whose batches end with a `commit` frame (type 4).
+  ADR-0003 sections 8 and 9 have both.
+- `Writer.commit` may overlap an `append`, so one thread goes on writing while others wait for the
+  disk. `Writer.durable` reads how far the log is durable from any thread.
 - Records longer than a frame, which is at most 1 MiB: `wal.long_record.append` writes them in
   `part` frames (type 6) and `wal.Joiner` returns them whole from a replay (ADR-0003 section 6).
-- For callers of the parts: `wal.segment.TailRule`, `Recovery.sync_log` (makes a log durable before
-  redo builds on it), `Checkpoint.adopt` (lets a reopened log finish a reclaim that a crash cut
-  short) and `PageManager.sync_writes` (one file sync, page 0 left as it is).
-- Read-ahead window in `wal.Reader` (`read_window_size`, 64 KiB, allocated once in `open`):
-  sequential regular frames are served from memory, one positional read per window instead of
-  two per frame, and no byte is read twice. Replaying a 1 GiB log drops from 5.2 s to 0.35 s
-  (plan 006 item 11). Verdicts, locking and borrowing are unchanged.
-- Seeded crash model for `kv.Db` (`src/testing/kv_model_test.zig`): random put, delete, batch,
-  scan, checkpoint and reopen against a model at three page sizes, crashing through the
-  durable-boundary `FaultIo`; recovery must equal the last committed state, or that state plus
-  the whole in-flight op. `FaultIo` now forwards `dirCreateDir`, `dirOpenDir` and `dirClose`;
-  `Durable` documents that `fileSetLength` is unrecorded and that a failed `restore` still
-  clears the log.
-- `kv.Db` (`src/kv/db.zig`): `open` creates a database in an empty directory (page file, `wal/`,
-  root at page 1, ADR-0005) and reopens a cleanly closed one; `put`, `get`, `delete`, `flush`,
-  `close`. `open` on a crashed directory replays the log from the checkpoint (idempotent, a torn
-  tail is repaired), and `checkpoint` bounds the log and frees the page ids deletes left pending.
-- WAL `commit` frame (type 4, payload `first_lsn`; ADR-0005 section 8): the last frame of an
-  atomic group. `Recovery.truncate_after(last_lsn)` cuts a log back to a frame, and `CommitScan`
-  finds the last commit point of a replay and rejects a `first_lsn` that does not follow the
-  previous commit point (`Corrupted`).
-- `kv.Db` durability: `put` and `delete` log their `page_images` frame(s) and then one `commit`
-  frame, and return after it is durable per `SyncPolicy`. Recovery on `open` applies only frames
-  up to the last commit point and cuts the unfinished group, so no partial write is visible.
-- `kv.WriteBatch` (`src/kv/batch.zig`): `init` allocates the op table and byte arena once from
-  `batch_ops_max` and `batch_bytes_max`; `put`, `delete`, `clear`, `commit`. `commit` applies
-  all ops as one group (`Db.commit_ops`) under one `commit` frame: a crash shows none or all.
-  New `kv.Error.BatchTooLarge` (over the op or byte bound, at record and at commit time).
-- `kv.Db.scan` and `kv.Iterator` (`src/kv/iterator.zig`): a forward scan over the half-open
-  `kv.Range` `[start, end)` (`end == null` is +infinity; `start >= end` is empty; a bound over
-  `key_len_max` is `KeyTooLarge`). An entry borrows until the next `next`, `get`, `scan` or
-  `deinit`. `Db.generation` counts writes and `next` asserts no write happened during a live scan;
-  at most one `Iterator` is live per `Db`.
-
-- Durable-boundary `FaultIo` (`src/testing/durable.zig`, `Plan.durable`, `FaultIo.crash`): an
-  undo log in caller-given buffers records the pre-image and the old length of each positional
-  write, drops a file's entries at its successful sync, and `crash()` restores the rest, so
-  unsynced bytes are genuinely forgotten (no allocation; a full log is `error.UndoFull`). The WAL
-  recovery property test also runs through it, with no `CrashSink` cut. File creation, deletion
-  and directory entries are not modeled.
+- `Recovery.truncate_after` cuts a log back to a frame, `CommitScan` finds the last commit point of a
+  replay, `Recovery.sync_log` makes a log durable before redo builds on it, and `Checkpoint.adopt` lets
+  a reopened log finish a reclaim that a crash cut short.
+- `PageManager.sync_writes` (one file sync, page 0 left as it is), `create_unfinished`, `detach_log`,
+  `sync_again` and `write_image`, `wal.Writer.Options.start_lsn`, and `freelist.is_full`, which
+  `store` is built on. The file header has a field `log_start_lsn` at offset 48, 0 in every file but
+  a store's, and there is a page type 3, `store_meta`.
+- `testing.power_cut` and `testing.FaultIo` for consumers that test their own files: every sector,
+  length and name since the last sync is kept or lost on its own, syncs can fail, and `crash()`
+  forgets what was not synced.
 
 ### Changed
+- `wal.Reader` reads ahead 64 KiB: a replay of a 1 GiB log takes 0.35 s and took 5.2 s.
 - The software path of `codec.crc32c` takes eight bytes per step, which is five times as fast: about
   2 GB/s in place of 0.4. It is what a build for a baseline CPU runs. The values are the same.
-- A `Writer` whose write failed is no longer latched: the next `append` takes the same place, also
-  after a rotation that failed, so a log goes on when a full disk has room again. The file that
-  rotation has begun is deleted first: left there, it said that the old segment was synced to its
-  end, and a power cut later on made a log of `synced_frames` unreadable. Only a failed sync, or
-  a file that cannot be deleted, latches the writer.
-- A log written by a `kv.Db` before the `commit` frame existed is unreadable: its `checkpoint`
-  frames follow frames of no group and are `Corrupted`, and a crashed one has no commit point, so
-  its frames are cut. This is fine: `kv.Db` is unreleased.
-- `kv.Error` no longer has `NotImplemented`.
-- `Tree.insert` and `Tree.delete` with a writer attached assert the pool's WAL gate is on.
-- Migrated to Zig 0.17.1: `build.zig.zon` requires `minimum_zig_version = "0.17.1"`, so
-  consumers need that compiler. No public declaration and no on-disk byte changes: databases
-  written by the 0.16.0 and 0.17.1 builds are identical and each opens the other's.
-- `kv.Db` syncs the log twice per `put`, `delete` and batch: the page images, then the `commit`
-  frame. A lone 100 B put is about a third slower where a sync takes 60 µs, up to half on a disk
-  whose sync is all the cost; a batch of 100 is unchanged. See Fixed, KOZ-65.
-- `wal.segment.Options` and `wal.writer.Options` have a new field without a default, `tail_rule`:
-  `.every_frame` keeps the behaviour so far, `.commit_frames` is for logs whose batches end with
-  a `commit` frame.
-- `PageManager.allocate` and `ensure_page_count` no longer write page 0; the next `sync` (or
-  `close`) names the new pages. `AllocateError` and `FreeError` include the sync errors. A failed
-  sync is final for the `PageManager`.
+- A `Writer` whose write failed is no longer latched: the next `append` takes the same place, so a log
+  goes on when a full disk has room again. Only a failed sync, or a file that cannot be deleted,
+  latches the writer.
+- `version` is the one of `build.zig.zon`. It said 0.3.0 in v0.6.0.
 
 ### Fixed
-Power cuts that keep only part of the unsynced writes. The file formats are unchanged: a
-database of the build before opens in this one, and back.
-- A log that was reopened after a failed sync called frames durable that only the kernel had: a
-  later sync succeeds without writing them, and a power cut then took them away, or left a hole for
-  which the log was refused. `Writer.init` and `Recovery.sync_log` now write the undecided end of
-  the log once more before they sync it (ADR-0003 section 9, `wal/tail.zig`).
-- A `put` or batch in flight that reached the log only in part left a database that never opened
-  again (`ChecksumMismatch`). It is now cut off as the unfinished group it is, and damage to an
-  acknowledged group is still reported (KOZ-65).
-- A free list that reached the page file only in part made every write that needs a page fail
-  with `Corrupted`, for good. `open` now finds it and rebuilds it from the tree, leaked pages
-  included. `Db.free_list_state` says what `open` found (KOZ-66).
-- Page 0 could name pages beyond the end of the file, which `open` refuses. It now names a page
-  only once the length that covers it is durable (KOZ-68).
+What a power cut or a killed process could do to a log and a page file:
+- A log that was reopened after a failed sync called frames durable that only the kernel had. The
+  undecided end of the log is written once more before it is synced (ADR-0003 section 9).
 - After a killed process, recovery built on log frames, and on a segment's name, that no sync had
   covered: a power cut soon after could lose acknowledged writes or mix old and new pages. Both
   are made durable first.
@@ -140,21 +93,13 @@ database of the build before opens in this one, and back.
   write after the next `open` then stopped on an assertion. That write now finishes the deletion.
 - A new log segment whose header never reached the disk made `open` fail when the file system
   showed other bytes in its place.
+- A free list that reached the page file only in part made every write that needs a page fail with
+  `Corrupted`, and page 0 could name pages beyond the end of the file.
 
-### Docs
-- ADR-0005 kv layout v1: directory names, root = page 1, create and open order, a `commit`
-  frame (WAL type 4, reserved id) for batch atomicity. A v0.6.0 reader rejects such a log as
-  `Corrupted`.
-
-### Tests
-- Replay onto the live page file after `free_at` trunk stamps (rule B), and a failing `free_at`
-  in `release_frees` keeps ids queued without a double free.
-- A model of what a disk may hold after a power cut (`testing/power_cut.zig`, `Plan.disk` of
-  `FaultIo`): every sector, length and name since the last sync on its own. `kv_power_test.zig`
-  cuts scripts at every change, kills and restarts the process before the cut, and runs seeded
-  random rounds; every disk must open, hold what was acknowledged and take new writes.
-- One sealed crafted page per `Corrupted` branch of delete (`plan_merge`, `plan_level`) and the
-  cursor (`next`, `prev`, step back, left sibling); cursor scans assert tree height 3 at 512 B.
+### Known issues
+- On macOS, only the policy `full_fsync` waits until the drive has written its cache. With the others a
+  power cut can take commits that were reported as durable.
+- `lsm`, `snapshot` and `file.mmap` ship nothing yet.
 
 ## [0.6.0] - 2026-11-02
 
