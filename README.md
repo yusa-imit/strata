@@ -12,9 +12,10 @@ strata는 플랫폼 파일 I/O 추상화(fsync 정책, mmap, 락), 체크섬이 
 
 ## Status
 
-**Phases 1 to 4a landed (v0.6.0)** — `codec`, `file` (without mmap), `page`, `cache`, `wal`,
-`btree` and the `testing` crash harness are real, tested code. `lsm`, `kv` and `snapshot` are
-still stubs (a doc comment and an `Error` set). 안정 릴리즈 전까지 API는 변경될 수 있다.
+`codec`, `file` (without mmap), `page`, `cache`, `wal`, `btree`, `store`, `kv` and the `testing` crash
+harness are real, tested code. `lsm` and `snapshot` are still stubs (a doc comment and an `Error`
+set). silica keeps its databases in a `store`, and zoltraak and synod their logs in a `wal`. 안정
+릴리즈 전까지 API는 변경될 수 있다.
 
 ## Modules
 
@@ -26,23 +27,20 @@ still stubs (a doc comment and an `Error` set). 안정 릴리즈 전까지 API�
 | `strata.cache` | Buffer pool (CLOCK), pin/unpin guards, dirty tracking, stats. | Landed |
 | `strata.wal` | Segmented write-ahead log: frames, group-commit writer, reader, checkpoint, recovery. | Landed |
 | `strata.btree` | Page-based B+Tree: slotted nodes, split/merge, overflow pages, range cursors, WAL-logged insert/delete. | Landed (bulk load planned) |
-| `strata.store` | Pages that change in transactions, for consumers with data structures of their own: snapshot reads that never wait, one writer, savepoints, one sync per commit, one file. | In main, not released |
+| `strata.store` | Pages that change in transactions, for consumers with data structures of their own: snapshot reads that never wait, one writer, savepoints, one sync per commit, one file. | Landed |
 | `strata.lsm` | LSM tree: skiplist memtable, SSTable (blocks, index, bloom), compaction, manifest. | Planned |
-| `strata.kv` | Embedded KV engine: Db open/get/put/delete/scan, WriteBatch, Snapshot, engine selection. | Planned |
+| `strata.kv` | Embedded KV engine on the B+Tree: Db open/get/put/delete/scan, WriteBatch, checkpoint. | Landed (Snapshot planned) |
 | `strata.snapshot` | Streaming snapshot writer/reader with versioned chunked format. | Planned |
 | `strata.testing` | Crash-injection harness (torn writes, truncation at arbitrary offsets), differential model. | Landed (model planned) |
 
 ## Install
 
 ```bash
-zig fetch --save https://github.com/yusa-imit/strata/archive/refs/tags/v0.6.0.tar.gz
+zig fetch --save https://github.com/yusa-imit/strata/archive/refs/tags/v0.7.0.tar.gz
 ```
 
-v0.6.0 adds the B+Tree (ADR-0004 format v1: slotted leaf and internal pages, overflow chains,
-cursors, WAL-logged insert and delete). v0.5.0 added the segmented write-ahead log (ADR-0003
-WAL format v1: segment files, group-commit writer, reader, recovery replay, full-page-image
-redo, checkpoint with segment reclaim) and the buffer pool's WAL-before-data gate on top of the
-v0.4.0 page layer and CLOCK buffer pool (see `CHANGELOG.md`).
+v0.7.0 adds `store` and `kv`, and needs Zig 0.17.1. A project on Zig 0.16 stays on v0.6.0. See the
+[changelog](CHANGELOG.md).
 Modules marked `Planned` above ship nothing yet.
 
 ```zig

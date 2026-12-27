@@ -31,9 +31,12 @@ pub fn build(b: *std.Build) void {
 
 /// Public library module — consumers `@import("strata")`.
 fn addLibraryModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
     return b.addModule("strata", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .imports = &.{.{ .name = "build_options", .module = options.createModule() }},
     });
 }
 
