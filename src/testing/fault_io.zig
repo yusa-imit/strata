@@ -233,9 +233,14 @@ fn forward_dir_rename(
 ) Dir.RenameError!void {
     const self = self_of(userdata);
     assert(self.inner.vtable.dirRename != forward_dir_rename);
-    assert(self.plan.disk == null); // The disk model does not know renames.
     const inner = self.inner;
-    return inner.vtable.dirRename(inner.userdata, old_dir, old_path, new_dir, new_path);
+    if (self.plan.disk) |disk| {
+        if (!disk.admit()) return error.AccessDenied;
+    }
+    try inner.vtable.dirRename(inner.userdata, old_dir, old_path, new_dir, new_path);
+    const disk = self.plan.disk orelse return;
+    const from = inode_of(inner, dir_as_file(old_dir));
+    disk.renamed(from, old_path, inode_of(inner, dir_as_file(new_dir)), new_path);
 }
 
 fn forward_dir_open_dir(
@@ -270,7 +275,9 @@ fn forward_dir_create_file(
     }
     const file = try self.inner.vtable.dirCreateFile(self.inner.userdata, dir, sub_path, options);
     if (self.plan.disk) |disk| {
-        disk.created(inode_of(self.inner, dir_as_file(dir)), sub_path, inode_of(self.inner, file));
+        const inode = inode_of(self.inner, file);
+        disk.created(inode_of(self.inner, dir_as_file(dir)), sub_path, inode);
+        if (options.truncate) disk.resized(inode, 0);
     }
     return file;
 }

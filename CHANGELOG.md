@@ -20,7 +20,8 @@ All notable changes to this project are documented in this file. The format foll
   and page type 3, `store_meta`. The format version stays 1, and `kv` files keep their bytes.
 - `wal.Writer.Options.start_lsn`, `PageManager.create_unfinished`, `detach_log`, `sync_again` and
   `write_image`, and `freelist.is_full`, which `store` is built on.
-- `testing.power_cut` models directories that are created and deleted, and a failed sync, which loses
+- `testing.power_cut` models directories that are created and deleted, files that are renamed or made
+  anew, and a failed sync, which loses
   for good what the file had not synced. `FaultIo` forwards what a store calls.
 - `kv.Db.free_list_state`: whether `open` found the free list sound, rebuilt it, or had to give it
   up because the tree is damaged as well (`page/freelist_repair.zig`, ADR-0002 section 7).

@@ -25,11 +25,13 @@
 //! reads still show them, but no later sync makes them durable, which is how Linux does it.
 //!
 //! Directories that are created or deleted in an adopted one are names like those of files; one
-//! whose name is gone after the cut takes everything in it along.
+//! whose name is gone after the cut takes everything in it along. A file is renamed as a whole:
+//! after the cut it has the new name, and whatever had that before is gone, or all is as if there
+//! had been no rename.
 //!
-//! Not modeled: renames, a create that truncates a file already there, two handles writing one file
-//! under two names, and `fdatasync` through `file.platform`, which does not go through `Io` (use
-//! the `.fsync` policy). Files are known by inode, so a file may be closed and opened again freely.
+//! Not modeled: renames of directories, two handles writing one file under two names, and
+//! `fdatasync` through `file.platform`, which does not go through `Io` (use the `.fsync` policy).
+//! Files are known by inode, so a file may be closed and opened again freely.
 //!
 //! Allocation: a test double, so it allocates as it goes, from the `gpa` given to `init`. An
 //! allocation failure latches `out_of_memory`, which `survive` reports. Not thread-safe.
@@ -119,6 +121,11 @@ const Name = struct {
     on_disk: bool,
     live: bool,
     touched: bool,
+    /// Never used again, unlike an index in `names`.
+    id: u32,
+    /// The name that a rename gave to this file, or to the one that took its place: if that one is
+    /// there after a cut, this one is not.
+    gone_with: ?u32 = null,
 
     fn less(_: void, a: Name, b: Name) bool {
         assert(a.directory == b.directory);
@@ -131,6 +138,7 @@ pub const Disk = struct {
     gpa: Allocator,
     nodes: std.ArrayList(Node),
     names: std.ArrayList(Name),
+    names_count: u32,
     directories: std.ArrayList(Directory),
     /// Changes seen so far, syncs included.
     calls: u32,
@@ -144,6 +152,7 @@ pub const Disk = struct {
             .gpa = gpa,
             .nodes = .empty,
             .names = .empty,
+            .names_count = 0,
             .directories = .empty,
             .calls = 0,
             .cut_after = null,
@@ -222,13 +231,36 @@ pub const Disk = struct {
             .on_disk = true,
             .live = true,
             .touched = false,
+            .id = self.next_id(),
         });
     }
 
-    /// `adopt` of `dir` and of the directories in it, which hold only files.
+    /// `adopt` of `dir` and of all directories in it, however deep.
     pub fn adopt_tree(self: *Disk, io: Io, dir: Io.Dir, path: []const u8) AdoptError!void {
-        const parent: u32 = @intCast(self.directories.items.len);
+        const first: u32 = @intCast(self.directories.items.len);
         try self.adopt(io, dir, path);
+        for (first..first + adopt_entries_max) |parent| {
+            if (parent == self.directories.items.len) break;
+            try self.adopt_children(io, dir, path.len, @intCast(parent));
+        } else return error.InputOutput; // Not a directory this model is meant for.
+        assert(self.directories.items.len > first);
+    }
+
+    /// Adopts the directories in the one with the index `parent`, whose path begins with that of
+    /// `top`, which is `top_len` long.
+    fn adopt_children(
+        self: *Disk,
+        io: Io,
+        top: Io.Dir,
+        top_len: usize,
+        parent: u32,
+    ) AdoptError!void {
+        const path = self.directories.items[parent].path;
+        assert(path.len >= top_len);
+        const relative = if (path.len == top_len) "." else path.slice()[top_len + 1 ..];
+        var dir = top.openDir(io, relative, .{ .iterate = true }) catch return error.InputOutput;
+        defer dir.close(io);
+
         var it = dir.iterate();
         for (0..adopt_entries_max) |_| {
             const entry = (it.next(io) catch return error.InputOutput) orelse break;
@@ -239,8 +271,9 @@ pub const Disk = struct {
             defer sub.close(io);
 
             const child: u32 = @intCast(self.directories.items.len);
-            const sub_path = join(path, entry.name);
+            const sub_path = join(path.slice(), entry.name);
             try self.adopt(io, sub, sub_path.slice());
+            assert(self.directories.items.len == child + 1);
             self.directories.items[child].parent = parent;
             try self.names.append(self.gpa, .{
                 .directory = parent,
@@ -250,9 +283,9 @@ pub const Disk = struct {
                 .on_disk = true,
                 .live = true,
                 .touched = false,
+                .id = self.next_id(),
             });
         } else return error.InputOutput; // Not a directory this model is meant for.
-        assert(self.directories.items.len > parent);
     }
 
     /// Counts one change that is about to happen; false when the power is already off, and then
@@ -354,6 +387,7 @@ pub const Disk = struct {
             .on_disk = false,
             .live = true,
             .touched = true,
+            .id = self.next_id(),
         }) catch self.starve();
     }
 
@@ -373,6 +407,7 @@ pub const Disk = struct {
             .on_disk = false,
             .live = true,
             .touched = true,
+            .id = self.next_id(),
         }) catch self.starve();
     }
 
@@ -388,6 +423,46 @@ pub const Disk = struct {
         if (entry.is_directory) self.directories.items[entry.node].live = false;
     }
 
+    /// The file `old_name` of directory `old` was renamed to `name` in directory `dir`.
+    pub fn renamed(
+        self: *Disk,
+        old: Io.File.INode,
+        old_name: []const u8,
+        dir: Io.File.INode,
+        name: []const u8,
+    ) void {
+        assert(name.len >= 1);
+        assert(name.len <= name_len_max);
+        const from = self.find_directory(old) orelse return;
+        const to = self.find_directory(dir) orelse return;
+        const source = self.find_name(from, old_name) orelse return;
+        const id = self.next_id();
+        const node = self.names.items[source].node;
+        assert(!self.names.items[source].is_directory);
+        for ([_]?u32{ source, self.find_name(to, name) }) |index| {
+            const entry = &self.names.items[index orelse continue];
+            assert(!entry.is_directory);
+            entry.live = false;
+            entry.touched = true;
+            entry.gone_with = id;
+        }
+        self.names.append(self.gpa, .{
+            .directory = to,
+            .node = node,
+            .text = .from(name),
+            .on_disk = false,
+            .live = true,
+            .touched = true,
+            .id = id,
+        }) catch self.starve();
+    }
+
+    fn next_id(self: *Disk) u32 {
+        assert(self.names_count < std.math.maxInt(u32));
+        defer self.names_count += 1;
+        return self.names_count;
+    }
+
     /// Writes one outcome of a cut at this point under `out`, one subdirectory per adopted
     /// directory. The model does not change, so another call gives another outcome.
     pub fn survive(self: *Disk, io: Io, out: Io.Dir, loss: Loss) SurviveError!void {
@@ -396,17 +471,19 @@ pub const Disk = struct {
         if (self.out_of_memory) return error.OutOfMemory;
         const kept = try self.gpa.alloc(bool, self.directories.items.len);
         defer self.gpa.free(kept);
+        const fates = try self.gpa.alloc(Fate, self.names.items.len);
+        defer self.gpa.free(fates);
 
         self.choose_directories(kept, loss);
+        self.choose_files(fates, loss);
         for (self.directories.items, kept) |*directory, is_kept| {
             if (!is_kept) continue;
             out.createDirPath(io, directory.path.slice()) catch return error.InputOutput;
         }
-        for (self.names.items) |*name| {
-            if (name.is_directory or !kept[name.directory]) continue;
+        for (self.names.items, fates) |*name, fate| {
+            if (name.is_directory or fate != .there or !kept[name.directory]) continue;
             const path = self.directories.items[name.directory].path.slice();
             const faced = loss_at(loss, path);
-            if (!name_survives(name, faced)) continue;
             const node = &self.nodes.items[name.node];
             const bytes = try image(self.gpa, node, faced);
             defer self.gpa.free(bytes.all);
@@ -419,6 +496,31 @@ pub const Disk = struct {
                 return error.InputOutput;
             };
         }
+    }
+
+    fn choose_files(self: *const Disk, fates: []Fate, loss: Loss) void {
+        assert(fates.len == self.names.items.len);
+        const names = self.names.items;
+        assert(names.len <= self.names_count);
+        // A name is newer than those that are gone with it.
+        for (0..names.len) |count| {
+            const index = names.len - 1 - count;
+            const name = &names[index];
+            const path = self.directories.items[name.directory].path.slice();
+            fates[index] = if (is_renamed(names, fates, index))
+                .gone
+            else
+                fate_of(name, loss_at(loss, path));
+        }
+    }
+
+    fn is_renamed(names: []const Name, fates: []const Fate, index: usize) bool {
+        const id = names[index].gone_with orelse return false;
+        assert(id > names[index].id);
+        for (names[index + 1 ..], fates[index + 1 ..]) |*newer, fate| {
+            if (newer.id == id) return fate != .never;
+        }
+        return true; // That name has been deleted since, for good.
     }
 
     /// Which directories are there after the cut. Of two with the same path the newer one is, which
@@ -558,6 +660,30 @@ fn name_survives(name: *const Name, loss: Loss) bool {
         .everything => name.on_disk,
         .nothing => name.live,
         .random => |chance| chance.source.boolean(),
+    };
+}
+
+/// What a cut has made of the name of a file: it had not come yet, or it was gone again.
+const Fate = enum { never, there, gone };
+
+/// Of a name that no rename has taken away.
+fn fate_of(name: *const Name, loss: Loss) Fate {
+    assert(name.text.len >= 1);
+    if (!name.touched) return .there;
+    assert(!(name.on_disk and name.live));
+    // Only a rename has touched it, and that did not get through.
+    if (name.on_disk and name.gone_with != null) return .there;
+    return switch (loss) {
+        .everything => if (name.on_disk) .there else .never,
+        .nothing => if (name.live) .there else .gone,
+        .random => |chance| if (chance.source.boolean())
+            .there
+        else if (name.live or name.gone_with != null)
+            .never
+        else if (name.on_disk or chance.source.boolean())
+            .gone
+        else
+            .never,
     };
 }
 
