@@ -211,6 +211,83 @@ test "power_cut: names wait for the sync of their directory" {
     try testing.expectError(error.FileNotFound, after.statFile(io, "old", .{}));
 }
 
+test "power_cut: a file has its old name or its new one" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const old = try case.adopt_file("to", 'a');
+    defer old.close(io);
+
+    const wrapped = case.fio.io();
+    for ([_]u8{ 'b', 'c' }) |byte| {
+        const from = try case.live.createFile(wrapped, "from", .{});
+        defer from.close(io);
+        const bytes: [sector]u8 = @splat(byte);
+        try from.writePositionalAll(wrapped, &bytes, 0);
+        try from.sync(wrapped);
+        try case.live.rename("from", case.live, "to", wrapped);
+    }
+    try expect_sectors(case.live, "to", "c");
+    var prng = std.Random.DefaultPrng.init(5);
+    var seen: std.EnumSet(enum { a, b, c, from }) = .empty;
+    for (0..100) |round| {
+        var path: [16]u8 = undefined;
+        var out = try case.outcome(try std.fmt.bufPrint(&path, "{d}", .{round}), .{
+            .random = .{ .source = prng.random(), .stale = false, .only = null },
+        });
+        defer out.close(io);
+
+        // Never none.
+        var first: [1]u8 = undefined;
+        const text = try out.readFile(io, "to", &first);
+        try testing.expectEqual(1, text.len);
+        seen.insert(switch (first[0]) {
+            'a' => .a,
+            'b' => .b,
+            'c' => .c,
+            else => return error.TestUnexpectedByte,
+        });
+        const has_from = if (out.statFile(io, "from", .{})) |_| true else |_| false;
+        if (has_from) seen.insert(.from);
+        // It was renamed as a whole.
+        try testing.expect(!(has_from and first[0] == 'c'));
+    }
+    try testing.expectEqual(4, seen.count());
+
+    const directory: Io.File = .{
+        .handle = case.live.handle,
+        .flags = .{ .nonblocking = false },
+    };
+    try directory.sync(wrapped);
+    var after = try case.outcome("after", .everything);
+    defer after.close(io);
+
+    try expect_sectors(after, "to", "c");
+    try testing.expectError(error.FileNotFound, after.statFile(io, "from", .{}));
+}
+
+test "power_cut: a file that is made anew may have what it had before" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const old = try case.adopt_file("a", 'a');
+    old.close(io);
+
+    const wrapped = case.fio.io();
+    const file = try case.live.createFile(wrapped, "a", .{});
+    defer file.close(io);
+
+    var before = try case.outcome("before", .everything);
+    defer before.close(io);
+
+    try expect_sectors(before, "a", "aaaa");
+    try file.sync(wrapped);
+    var after = try case.outcome("after", .everything);
+    defer after.close(io);
+
+    try testing.expectEqual(0, (try after.statFile(io, "a", .{})).size);
+}
+
 test "power_cut: from the cut on nothing reaches the files" {
     var case: Case = undefined;
     try case.init();
@@ -230,6 +307,7 @@ test "power_cut: from the cut on nothing reaches the files" {
     try testing.expectError(error.InputOutput, file.setLength(wrapped, sector));
     try testing.expectError(error.NoSpaceLeft, case.live.createFile(wrapped, "new", .{}));
     try testing.expectError(error.AccessDenied, case.live.deleteFile(wrapped, "a"));
+    try testing.expectError(error.AccessDenied, case.live.rename("a", case.live, "b", wrapped));
     try expect_sectors(case.live, "a", "baaa");
     var kept = try case.outcome("kept", .nothing);
     defer kept.close(io);
