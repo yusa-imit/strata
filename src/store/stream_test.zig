@@ -87,6 +87,32 @@ test "stream: a store becomes another one, larger or smaller, and goes on with i
     }
 }
 
+test "stream: the free list comes along when no page goes to the log before the commit" {
+    var one: Store = undefined;
+    try one.open_memory(gpa, fixtures.small);
+    defer one.close(io);
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    var lists_count: u32 = 0;
+    for (0..20) |_| {
+        try change(&one, random, &ids, 5);
+        var reader = try one.begin_read(io);
+        defer reader.end(io);
+        lists_count += @intFromBool((try reader.counts(io)).free > 0);
+
+        var other: Store = undefined;
+        try other.open_memory(gpa, fixtures.small);
+        defer other.close(io);
+        const bytes = try stream_of(&one);
+        defer gpa.free(bytes);
+        try replace(&other, bytes);
+        try changes_test.expect_same(&one, &other);
+    }
+    try testing.expect(lists_count > 10);
+}
+
 test "stream: one that is cut off or damaged leaves the store as it was" {
     var one: Store = undefined;
     try one.open_memory(gpa, fixtures.small);
