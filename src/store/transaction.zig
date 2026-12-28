@@ -52,6 +52,8 @@ pub const Page = struct {
     pins: u32,
     /// The savepoint it was last changed under; see `savepoint.zig`.
     level: u32,
+    /// The place of the last content that a savepoint has kept of it, counted from 1, or 0.
+    undo: u32,
     /// It was made out of zeros, perhaps because the last commit does not use it. So what the last
     /// commit has there says nothing (`changes.zig`).
     is_blank: bool,
@@ -109,6 +111,26 @@ pub const Transaction = struct {
         page.pins += 1;
         assert(page.bytes.len == self.store.page_size);
         return .{ .id = id, .bytes = page.bytes, .slot = store_mod.slot_none };
+    }
+
+    /// Page `id` as it was at savepoint `level`, which is still there, to be released. It had to be
+    /// in use then, and must not be changed while it is held. So one part of a program can go on
+    /// reading what it began with while another part changes it.
+    pub fn read_at(self: *Transaction, io: Io, id: u32, level: u32) Error!View {
+        assert(self.state == .open);
+        assert(level >= 1);
+        if (id >= self.points.marks.items[level - 1].page_count) return error.Corrupted;
+        const page = self.pages.getPtr(id) orelse return self.store.read(io, id, self.base);
+        const before = self.points.find(page, level) orelse return self.read(io, id);
+        if (before.* == .committed) return self.store.read(io, id, self.base);
+        if (before.* == .logged) {
+            const bytes = try self.store.gpa.alloc(u8, self.store.page_size);
+            errdefer self.store.gpa.free(bytes);
+            try self.read_image(io, id, before.logged, bytes);
+            before.* = .{ .bytes = bytes };
+        }
+        page.pins += 1; // Nobody can go back to a savepoint now, which would free the bytes.
+        return .{ .id = id, .bytes = before.bytes, .slot = store_mod.slot_none };
     }
 
     /// Page `id` to be changed in place, and released.
@@ -255,12 +277,13 @@ pub const Transaction = struct {
             .dirty = true,
             .pins = 0,
             .level = self.points.level(),
+            .undo = 0,
             .is_blank = false,
         };
         try self.give_bytes(&page);
         errdefer self.drop_bytes(&page);
 
-        try self.points.note_new(self.store.gpa, id);
+        page.undo = try self.points.note_new(self.store.gpa, id);
         self.pages.putAssumeCapacityNoClobber(id, page);
         return self.pages.getPtr(id).?;
     }

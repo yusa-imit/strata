@@ -409,6 +409,7 @@ pub const Snapshot = struct {
 };
 pub const Transaction = struct {
     pub fn read(self: *Transaction, io: Io, id: u32) Error!View;
+    pub fn read_at(self: *Transaction, io: Io, id: u32, level: u32) Error!View; // savepoint 때의 페이지
     pub fn write(self: *Transaction, io: Io, id: u32) Error!Edit;     // 같은 페이지의 사본을 바꾼다
     pub fn create(self: *Transaction, io: Io, page_type: u8) Error!Edit;
     pub fn free(self: *Transaction, io: Io, id: u32) Error!void;

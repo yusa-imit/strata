@@ -7,6 +7,16 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+- `store.Transaction.read_at` reads a page as it was at a savepoint, while the transaction goes on
+  changing it. So a query of an SQL database can go on with what it began with, while a function
+  that it calls changes the same table.
+
+### Changed
+- A savepoint that is released no longer leaves copies of pages that the savepoint before it has
+  kept already. A transaction with one savepoint around thousands of statements, each with its own,
+  kept a copy of each page for each of them until the end.
+
 ## [0.7.0] - 2026-12-27
 
 Two consumers use it now: silica keeps its databases in a `store`, and zoltraak and synod keep their

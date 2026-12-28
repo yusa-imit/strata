@@ -135,7 +135,10 @@ that is deleted stays open until its last reader is done.
 - **Savepoints.** While there is one, the first change of a page after it keeps what the page was:
   its bytes, or the LSN of its image, or that the transaction had not changed it. Going back puts
   that in place. If the log has a newer image of the page, the older content is logged again,
-  because recovery takes the last image before the `commit` frame.
+  because recovery takes the last image before the `commit` frame. What a savepoint has kept can be
+  read as well (`read_at`), so one part of a program can go on reading what it began with while
+  another part changes it. A released savepoint gives what it has kept to the one before, unless
+  that has the page already.
 - **Free pages** change like all others, so allocating and freeing roll back too. A page that is freed
   can be used again at once: whoever reads an older commit has the older version.
 - **The turn.** One transaction writes at a time. Who waits gets the turn when it is given back, so
