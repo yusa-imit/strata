@@ -5,11 +5,18 @@
 //! frame that nobody has pinned may go: the log or the page file has the bytes. The pages that a
 //! transaction is changing are not here but in the transaction (`transaction.zig`).
 //!
-//! Invariants: `map` names exactly the slots that are not `unused`; a `loading` slot is pinned by
-//! the one who reads the bytes; `held` counts the slots with bytes. `held` exceeds `count_max` only
+//! Invariants: each slot that is not `unused` is in the list of the bucket of its key, and no other
+//! is; a `loading` slot is pinned by the one who reads the bytes; `held` counts the slots with
+//! bytes. `held` exceeds `count_max` only
 //! while so many are pinned: rather than to fail a reader, the cache grows, and shrinks at `unpin`.
 //! A store in memory has no other place for a page, so its `count_max` has no limit and nothing is
 //! ever evicted.
+//!
+//! The buckets are lists through the slots and not a hash map of the standard library. That one
+//! marks the place of an entry that goes, and looks past all marks for a key that it does not have.
+//! In a full cache each page that comes lets another one go, so nearly all places had a mark, and
+//! to find out that a page is not here took a look at the whole table: 45 us with 2000 pages.
+//!
 //! Allocation: page buffers one by one, and the two tables, from the `gpa` of each call.
 //! Thread-safety: none; the lock of its shard guards it. The bytes of a pinned frame may be read
 //! without it.
@@ -34,12 +41,14 @@ const Slot = struct {
     state: State,
     /// Used since the clock hand last passed.
     referenced: bool,
-    next_unused: u32,
+    /// The next slot in the bucket, or the next unused one.
+    next: u32,
 };
 
 pub const Frames = struct {
     slots: std.ArrayList(Slot),
-    map: std.AutoHashMapUnmanaged(Key, u32),
+    /// The first slot of each list, or `none`. As many as a power of two, or none yet.
+    buckets: []u32,
     /// Head of the list of unused slots.
     unused: u32,
     held: u32,
@@ -54,7 +63,7 @@ pub const Frames = struct {
         assert(count_max >= 1);
         return .{
             .slots = .empty,
-            .map = .empty,
+            .buckets = &.{},
             .unused = none,
             .held = 0,
             .hand = 0,
@@ -65,22 +74,57 @@ pub const Frames = struct {
     }
 
     pub fn deinit(self: *Frames, gpa: Allocator) void {
-        assert(self.held == self.map.count());
+        assert(self.held <= self.slots.items.len);
         for (self.slots.items) |slot| {
             assert(slot.pins == 0);
             gpa.free(slot.bytes);
         }
         self.slots.deinit(gpa);
-        self.map.deinit(gpa);
+        gpa.free(self.buckets);
         self.* = undefined;
     }
 
     /// The slot of `key`, `loading` or `ready`, or null.
     pub fn find(self: *const Frames, key: Key) ?u32 {
-        assert(self.held == self.map.count());
-        const index = self.map.get(key) orelse return null;
-        assert(self.slots.items[index].state != .unused);
-        return index;
+        assert(self.held <= self.slots.items.len);
+        if (self.buckets.len == 0) return null;
+        var index = self.bucket_of(key).*;
+        while (index != none) : (index = self.slots.items[index].next) {
+            const slot = &self.slots.items[index];
+            assert(slot.state != .unused);
+            if (slot.key.id == key.id and slot.key.lsn == key.lsn) return index;
+        }
+        return null;
+    }
+
+    fn bucket_of(self: *const Frames, key: Key) *u32 {
+        assert(std.math.isPowerOfTwo(self.buckets.len));
+        const hash = std.hash.int(std.hash.int(key.lsn) +% key.id);
+        return &self.buckets[@intCast(hash & (self.buckets.len - 1))];
+    }
+
+    /// Puts a slot into the list of its key.
+    fn link(self: *Frames, index: u32) void {
+        const slot = &self.slots.items[index];
+        assert(slot.state != .unused);
+        const bucket = self.bucket_of(slot.key);
+        assert(bucket.* != index);
+        slot.next = bucket.*;
+        bucket.* = index;
+        assert(slot.next != index);
+    }
+
+    /// Takes a slot out of the list of its key.
+    fn unlink(self: *Frames, index: u32) void {
+        const slot = &self.slots.items[index];
+        assert(slot.state != .unused);
+        var place = self.bucket_of(slot.key);
+        while (place.* != index) {
+            assert(place.* != none);
+            place = &self.slots.items[place.*].next;
+        }
+        place.* = slot.next;
+        slot.next = none;
     }
 
     pub fn is_ready(self: *const Frames, index: u32) bool {
@@ -122,14 +166,28 @@ pub const Frames = struct {
     fn make_room(self: *Frames, gpa: Allocator, more: u32) Allocator.Error!void {
         assert(more <= none - self.slots.items.len);
         try self.slots.ensureUnusedCapacity(gpa, more);
-        try self.map.ensureUnusedCapacity(gpa, more);
+        if (self.buckets.len < self.slots.capacity) try self.add_buckets(gpa);
         assert(self.slots.unusedCapacitySlice().len >= more);
+    }
+
+    /// Makes at least one bucket for each slot that there is room for.
+    fn add_buckets(self: *Frames, gpa: Allocator) Allocator.Error!void {
+        assert(self.buckets.len < self.slots.capacity);
+        const count = std.math.ceilPowerOfTwoAssert(usize, self.slots.capacity);
+        const buckets = try gpa.alloc(u32, count);
+        @memset(buckets, none);
+        gpa.free(self.buckets);
+        self.buckets = buckets;
+        for (self.slots.items, 0..) |slot, index| {
+            if (slot.state != .unused) self.link(@intCast(index));
+        }
+        assert(self.buckets.len >= self.slots.capacity);
     }
 
     /// A pinned slot for `key`, which has none yet, with bytes for the caller to fill: `loading`
     /// until `ready` or `abandon`.
     pub fn claim(self: *Frames, gpa: Allocator, key: Key) Allocator.Error!u32 {
-        assert(self.map.get(key) == null);
+        assert(self.find(key) == null);
         try self.make_room(gpa, self.reserved + 1);
         const bytes = self.evict() orelse try gpa.alloc(u8, self.page_size);
         const index = self.put(key, bytes);
@@ -160,7 +218,7 @@ pub const Frames = struct {
     /// Takes over `bytes`, a page that a commit has written as `key`. `reserve` made room for it.
     pub fn adopt(self: *Frames, gpa: Allocator, key: Key, bytes: []u8) void {
         assert(bytes.len == self.page_size);
-        assert(self.map.get(key) == null);
+        assert(self.find(key) == null);
         assert(self.reserved >= 1);
         self.reserved -= 1;
         if (self.evict()) |old| gpa.free(old);
@@ -170,20 +228,23 @@ pub const Frames = struct {
 
     /// Forgets the version `key`, if it is here. Nobody may have it pinned.
     pub fn drop(self: *Frames, gpa: Allocator, key: Key) void {
-        const index = self.map.get(key) orelse return;
+        const index = self.find(key) orelse return;
         assert(self.slots.items[index].pins == 0);
         assert(self.slots.items[index].state == .ready);
         self.discard(gpa, index);
+        assert(self.find(key) == null);
     }
 
     /// The version `from` is now called `to`, which must not be here: the page file has it.
     pub fn rename(self: *Frames, from: Key, to: Key) void {
         assert(from.id == to.id);
-        assert(self.map.get(to) == null);
-        const index = self.map.get(from) orelse return;
-        assert(self.map.remove(from));
-        self.map.putAssumeCapacityNoClobber(to, index); // The removal made room.
+        assert(self.find(to) == null);
+        const index = self.find(from) orelse return;
+        self.unlink(index);
         self.slots.items[index].key = to;
+        self.link(index);
+        assert(self.find(from) == null);
+        assert(self.find(to) == index);
     }
 
     /// A slot that holds `bytes` as `key`, `ready` and not pinned. Room was reserved.
@@ -195,19 +256,19 @@ pub const Frames = struct {
             .pins = 0,
             .state = .ready,
             .referenced = true,
-            .next_unused = none,
+            .next = none,
         };
         const index = if (self.unused == none) appended: {
             self.slots.appendAssumeCapacity(slot);
             break :appended @as(u32, @intCast(self.slots.items.len - 1));
         } else self.unused;
         if (index == self.unused) {
-            self.unused = self.slots.items[index].next_unused;
+            self.unused = self.slots.items[index].next;
             self.slots.items[index] = slot;
         }
-        self.map.putAssumeCapacityNoClobber(key, index);
+        self.link(index);
         self.held += 1;
-        assert(self.held == self.map.count());
+        assert(self.held <= self.slots.items.len);
         return index;
     }
 
@@ -223,14 +284,14 @@ pub const Frames = struct {
         const slot = &self.slots.items[index];
         assert(slot.pins == 0);
         assert(slot.state != .unused);
-        assert(self.map.remove(slot.key));
+        self.unlink(index);
         slot.* = .{
             .key = .{ .id = 0, .lsn = 0 },
             .bytes = &.{},
             .pins = 0,
             .state = .unused,
             .referenced = false,
-            .next_unused = self.unused,
+            .next = self.unused,
         };
         self.unused = index;
         self.held -= 1;
@@ -311,4 +372,79 @@ test "room that a commit has reserved is not given to readers" {
     }
     try std.testing.expectEqual(0, frames.reserved);
     try std.testing.expectEqual(202, frames.held);
+}
+
+/// Whether the lists have every slot with bytes, once, and nothing else.
+fn expect_whole(frames: *const Frames) !void {
+    var count: u32 = 0;
+    for (frames.buckets) |first| {
+        var next = first;
+        while (next != none) : (next = frames.slots.items[next].next) {
+            try std.testing.expectEqual(next, frames.find(frames.slots.items[next].key).?);
+            count += 1;
+        }
+    }
+    try std.testing.expectEqual(frames.held, count);
+}
+
+test "a page that is not here is noticed soon, however many have gone" {
+    const gpa = std.testing.allocator;
+    var frames: Frames = .init(512, 250);
+    defer frames.deinit(gpa);
+    for (1..50_000) |id| {
+        const slot = try frames.claim(gpa, .{ .id = @intCast(id), .lsn = 0 });
+        frames.ready(slot);
+        frames.unpin(gpa, slot);
+    }
+    try expect_whole(&frames);
+    for (frames.buckets) |first| {
+        var next = first;
+        for (0..8) |_| {
+            if (next == none) break;
+            next = frames.slots.items[next].next;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
+test "random use of the cache, compared with a model" {
+    const gpa = std.testing.allocator;
+    var frames: Frames = .init(512, 20);
+    defer frames.deinit(gpa);
+    // The version of each page that was named last, and whether it is pinned.
+    var lsns: [60]Lsn = @splat(0);
+    var pinned: [60]?u32 = @splat(null);
+    defer for (pinned) |slot| if (slot) |index| frames.unpin(gpa, index);
+    var prng: std.Random.DefaultPrng = .init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..20_000) |_| {
+        const id = random.uintLessThan(u32, 60);
+        const key: Key = .{ .id = id + 1, .lsn = lsns[id] };
+        if (pinned[id]) |index| {
+            try std.testing.expectEqual(index, frames.find(key).?);
+            try std.testing.expect(std.mem.allEqual(u8, frames.bytes_of(index), @truncate(id)));
+            if (random.boolean()) {
+                const new: Key = .{ .id = key.id, .lsn = key.lsn + 1 };
+                frames.rename(key, new);
+                lsns[id] = new.lsn;
+                try std.testing.expectEqual(null, frames.find(key));
+            }
+            frames.unpin(gpa, index);
+            pinned[id] = null;
+        } else if (frames.find(key)) |index| {
+            if (random.uintLessThan(u8, 4) == 0) {
+                frames.drop(gpa, key);
+                try std.testing.expectEqual(null, frames.find(key));
+            } else {
+                frames.pin(index);
+                pinned[id] = index;
+            }
+        } else {
+            const index = try frames.claim(gpa, key);
+            @memset(frames.bytes_of(index), @truncate(id));
+            frames.ready(index);
+            pinned[id] = index;
+        }
+        if (random.uintLessThan(u8, 100) == 0) try expect_whole(&frames);
+    }
+    try expect_whole(&frames);
 }

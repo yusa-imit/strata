@@ -63,7 +63,7 @@ pub const Shard = struct {
     }
 
     pub fn unlock(self: *Shard, io: Io) void {
-        assert(self.frames.held == self.frames.map.count());
+        assert(self.frames.held <= self.frames.slots.items.len);
         self.mutex.unlock(io);
     }
 
