@@ -119,8 +119,9 @@ Versions and frames are split into 16 shards by page id, each with a lock of its
 four threads reading cached pages got 1.1 million pages per second together, less than one thread
 alone (4.0). With shards they get 4.8. No lock is held while a file is read or written.
 
-An image is read back from the log by its LSN. `LogFiles` keeps a handle to each live segment; one
-that is deleted stays open until its last reader is done.
+An image is read back from the log by its LSN. `LogFiles` keeps handles to the 64 segments that were
+read last, since the log of one transaction can have more segments than a process may have open
+files. A segment that is deleted stays open until its last reader is done.
 
 ### 6. Transactions
 

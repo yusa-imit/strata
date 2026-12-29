@@ -459,4 +459,5 @@ pub const Store = struct {
 
 test {
     _ = @import("store_test.zig"); // Contract tests live in their own files (800-line limit).
+    _ = @import("log_files_test.zig");
 }
