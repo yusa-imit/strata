@@ -21,6 +21,10 @@ All notable changes to this project are documented in this file. The format foll
 - A `store.Transaction` failed with `InputOutput` when its log had about as many segments as a
   process may have open files, which is 1024 on most systems and 256 on macOS. The store kept a
   handle to each segment. Now it keeps 64, and opens the others again when somebody reads them.
+- A read of a page that is not in the cache of a `store.Store` got slower with the number of pages that
+  it holds: 4 us with 2000 in eight shards, and 45 us with eight times as many, besides the time of
+  the disk. Now it takes 0.05 us. The hash map of the standard library looks past the places of all
+  entries that have gone.
 
 ## [0.7.0] - 2026-12-27
 
