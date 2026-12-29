@@ -104,12 +104,15 @@ pub const Disk = struct {
 
     /// Where the version of page `id` is: its image at `at` in the log, or the page file for null.
     /// The caller makes sure that the version stays until this returned.
-    pub fn locate(self: *Disk, io: Io, id: u32, at: ?Lsn) error{Corrupted}!Place {
+    pub fn locate(self: *Disk, io: Io, id: u32, at: ?Lsn) Error!Place {
         assert(id >= 1);
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
 
-        if (at) |lsn| return .{ .log = self.files.acquire(lsn) };
+        if (at) |lsn| {
+            const hold = self.files.acquire(io, lsn) catch |err| return map(err);
+            return .{ .log = hold };
+        }
         if (id >= self.page_end) return error.Corrupted; // Named by a page, but never written.
         return .{ .pages = @as(u64, id) * self.pages.page_size };
     }
@@ -204,13 +207,10 @@ pub const Disk = struct {
         const current = log.writer.current;
         assert(current.index >= 1);
         if (self.files.newest() == current.index) return; // Only this thread changes it.
-        const handle = LogFiles.open(io, log.dir, current.index) catch |err| return map(err);
-        errdefer handle.close(io);
-
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
 
-        try self.files.add(gpa, current.index, current.first_lsn, handle);
+        try self.files.add(gpa, log.dir, current.index, current.first_lsn);
         assert(self.files.newest() == current.index);
     }
 

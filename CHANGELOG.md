@@ -17,6 +17,11 @@ All notable changes to this project are documented in this file. The format foll
   kept already. A transaction with one savepoint around thousands of statements, each with its own,
   kept a copy of each page for each of them until the end.
 
+### Fixed
+- A `store.Transaction` failed with `InputOutput` when its log had about as many segments as a
+  process may have open files, which is 1024 on most systems and 256 on macOS. The store kept a
+  handle to each segment. Now it keeps 64, and opens the others again when somebody reads them.
+
 ## [0.7.0] - 2026-12-27
 
 Two consumers use it now: silica keeps its databases in a `store`, and zoltraak and synod keep their

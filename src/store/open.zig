@@ -28,7 +28,6 @@ const segment = @import("../wal/segment.zig");
 const disk_mod = @import("disk.zig");
 const errors = @import("errors.zig");
 const log_dir = @import("log_dir.zig");
-const LogFiles = @import("log_files.zig").LogFiles;
 const meta_page = @import("meta.zig");
 const Shard = @import("shard.zig").Shard;
 const store_mod = @import("store.zig");
@@ -363,10 +362,7 @@ fn read_log(
     if (reader.live_count == 0) return error.LogMissing;
     if (reader.entries[0].first_lsn > from) return error.LogMissing;
     for (reader.entries[0..reader.live_count]) |entry| {
-        const handle = LogFiles.open(io, dir, entry.index) catch |err| return map(err);
-        errdefer handle.close(io);
-
-        try disk.files.add(store.gpa, entry.index, entry.first_lsn, handle);
+        try disk.files.add(store.gpa, dir, entry.index, entry.first_lsn);
     }
     var is_reached = false;
     while (true) {
