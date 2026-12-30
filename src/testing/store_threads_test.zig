@@ -137,15 +137,19 @@ test "store threads: readers see whole commits while others write, on a disk" {
 }
 
 /// Syncs again and again. Whatever had been committed before is then no part of what is pending.
+/// Writes back as well.
 fn sync(shared: *Shared) !u64 {
     var count: u64 = 0;
-    while (!shared.is_done.load(.monotonic)) : (count += 1) try shared.store.sync(io);
+    while (!shared.is_done.load(.monotonic)) : (count += 1) {
+        try shared.store.sync(io);
+        if (shared.store.is_write_back_due()) shared.store.write_back_log(io);
+    }
     assert(count <= std.math.maxInt(u64));
-    assert(shared.store.disk != null);
+    assert(shared.store.on_disk() != null);
     return count;
 }
 
-test "store threads: one syncs while others commit without a sync" {
+test "store threads: one syncs and writes back while others commit without a sync" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -158,6 +162,7 @@ test "store threads: one syncs while others commit without a sync" {
     var options = fixtures.small;
     options.sync_policy = .fsync;
     options.is_commit_synced = false;
+    options.write_back_by = .caller;
     try shared.store.open(io, gpa, tmp.dir, fixtures.name, options);
     defer shared.store.close(io);
 

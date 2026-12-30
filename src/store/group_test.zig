@@ -269,6 +269,76 @@ test "group: a write-back while somebody begins to read what was there before th
     try testing.expectEqual(1, try fixture.seen());
 }
 
+/// Somebody who commits and reads in the middle of a sync that a write-back waits for.
+const Beside = struct {
+    var fixture: ?*Fixture = null;
+    var syncs_before: u32 = 0;
+    var seen: u64 = 0;
+
+    fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        const fio: *FaultIo = @ptrCast(@alignCast(userdata));
+        assert(fio.plan.sync_fail_after == null);
+        if (fixture != null and syncs_before == 0) {
+            const owner = fixture.?;
+            fixture = null;
+            run(owner) catch return error.InputOutput;
+        } else syncs_before -|= 1;
+        return fio.inner.vtable.fileSync(fio.inner.userdata, file);
+    }
+
+    fn run(owner: *Fixture) !void {
+        assert(fixture == null);
+        assert(!owner.store.moving.tryLock());
+        var tx: Transaction = undefined;
+        try owner.start(&tx);
+        try tx.commit_finish(owner.over());
+        seen = try owner.seen();
+    }
+};
+
+test "group: others commit and read while a commit writes the log back" {
+    const commits = 40;
+    var step: u32 = 0;
+    while (true) : (step += 1) {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const over = fixture.over();
+        const store = &fixture.store;
+
+        var first: Transaction = undefined;
+        for (0..commits - 1) |_| { // Enough for a few segments.
+            try fixture.start(&first);
+            try first.commit_finish(over);
+        }
+        try testing.expectEqual(0, store.stats.write_backs);
+        store.options.write_back_bytes = 1; // Every commit finds the log long enough.
+        store.write_back_at = 1;
+        try fixture.start(&first);
+        fixture.fio.vtable.fileSync = Beside.sync;
+        Beside.syncs_before = 1 + step; // One is for the commit itself.
+        Beside.fixture = &fixture;
+        try first.commit_finish(over);
+        try testing.expectEqual(null, store.stats.write_back_error);
+        try testing.expect(store.stats.write_backs >= 1);
+        const is_last = Beside.fixture != null;
+        Beside.fixture = null;
+        if (is_last) break;
+
+        try testing.expectEqual(commits + 1, Beside.seen);
+        try testing.expectEqual(commits + 1, try fixture.seen());
+        // The write-back was only of the first one, and the process ends.
+        try testing.expect(store.versions_count(over) > 0);
+        store.disk.?.close(over, gpa);
+        store.deinit_memory();
+        var options = fixtures.patient();
+        options.sync_policy = .fsync;
+        try store.open(over, gpa, fixture.tmp.dir, fixtures.name, options);
+        try testing.expectEqual(commits + 1, try fixture.seen());
+    }
+    try testing.expect(step >= 4); // The pages, page 0, and a directory for each segment.
+}
+
 test "group: in memory a commit has two halves as well" {
     var store: Store = undefined;
     try store.open_memory(gpa, fixtures.small);

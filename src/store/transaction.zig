@@ -92,6 +92,8 @@ pub const Transaction = struct {
     points: savepoint.Points,
     /// Its commit, or the one it builds on if it has changed nothing, once it is `started`.
     lsn: Lsn,
+    /// Its commit has found that the log is long, and whoever commits has to write it back.
+    writes_back: bool,
     state: State,
 
     /// For `Store.begin_write`.
@@ -110,6 +112,7 @@ pub const Transaction = struct {
             .first_lsn = 0,
             .points = .empty,
             .lsn = 0,
+            .writes_back = false,
             .state = .open,
         };
         assert(self.meta.page_count >= meta_page.page_count_min);
@@ -343,7 +346,7 @@ pub const Transaction = struct {
     /// Puts changed pages into the log when there are too many in memory.
     fn make_room(self: *Transaction, io: Io) Error!void {
         if (self.resident < self.store.options.transaction_pages_max) return;
-        if (self.store.disk == null) return; // There is no other place.
+        if (self.store.on_disk() == null) return; // There is no other place.
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
 
@@ -379,7 +382,11 @@ pub const Transaction = struct {
         if (images.items.len == 0) return;
         std.mem.sort(Image, images.items, {}, id_less);
         if (disk.failed) return error.Failed;
-        try disk.start_log(io, gpa);
+        if (disk.log == null) {
+            self.store.moving.lockUncancelable(io);
+            defer self.store.moving.unlock(io);
+            try disk.start_log(io, gpa);
+        }
         var rest: []const Image = images.items;
         while (rest.len > 0) {
             const appended = try disk.append_images(io, gpa, rest);
@@ -482,17 +489,17 @@ pub const Transaction = struct {
         const store = self.store;
         const has_changes = self.pages.count() > 0;
         if (has_changes) {
-            if (store.disk != null) try self.log_pages(io, .all);
+            if (store.on_disk() != null) try self.log_pages(io, .all);
             try self.reserve(io); // From the commit frame on nothing may fail for lack of memory.
         }
         self.lsn = if (!has_changes)
             self.base
-        else if (store.disk) |*disk|
+        else if (store.on_disk()) |disk|
             try disk.append_commit(io, store.gpa, self.first_lsn)
         else
             store.committed + 1;
         self.publish(io);
-        if (has_changes and store.disk != null) write_back.after_commit(store, io);
+        self.writes_back = has_changes and write_back.note_length(store);
         self.points.deinit(store.gpa);
         self.state = .started;
         store.end_turn(io);
@@ -500,7 +507,8 @@ pub const Transaction = struct {
 
     /// The second half: waits until the changes are durable, and with them all that was committed
     /// before, and lets everybody see them. Others may write meanwhile. After an error they are
-    /// lost, as is every commit that was built on them, and `rollback` is left to do.
+    /// lost, as is every commit that was built on them, and `rollback` is left to do. A commit that
+    /// has found the log long writes it back at the end, still beside others.
     pub fn commit_finish(self: *Transaction, io: Io) Error!void {
         assert(self.state == .started);
         const before = io.swapCancelProtection(.blocked);
@@ -521,6 +529,7 @@ pub const Transaction = struct {
         }
         self.pages.deinit(store.gpa);
         self.state = .done;
+        if (self.writes_back) write_back.if_long(store, io);
     }
 
     /// Room for the changed pages, in the shards they belong to.
@@ -562,7 +571,7 @@ pub const Transaction = struct {
     fn publish_page(self: *Transaction, io: Io, lsn: Lsn, id: u32, page: *Page) void {
         const store = self.store;
         assert(page.pins == 0);
-        assert(page.at != 0 or store.disk == null); // On a disk every version is in the log.
+        assert(page.at != 0 or store.on_disk() == null); // On a disk every version is in the log.
         const shard = store.shard_of(id);
         shard.lock(io);
         defer shard.unlock(io);

@@ -12,7 +12,7 @@
 //! durable, together with all that are there by then (`TailRule.synced_frames`). A page image goes
 //! to the page file only after that. `advance` moves `wal_lsn` forward only after the pages are
 //! synced, and deletes segments only after page 0 is. `retire` deletes the log only after page 0
-//! says that it is not needed.
+//! says that it is not needed. All that may happen beside somebody who writes into the log.
 //!
 //! Failures: after a failed sync of the log, or of the page 0 that names it, nobody knows what the
 //! disk has, and `failed` stays true until `retire` has made an end of that log. When the sync was
@@ -20,7 +20,10 @@
 //! the page file is no harm to the log: the next attempt writes the same pages again.
 //!
 //! Thread-safety: `lock` guards `files` and `page_end`. `locate` and `read` may be called by
-//! anyone; everything else only by the one who has the store's turn to write.
+//! anyone. Whoever holds `Store.moving` owns the page file and page 0, and moves `needed_from`:
+//! `begin_pages`, `write_page`, `sync_pages` and `advance` are for that one. Whoever has the
+//! store's turn to write owns the end of the log, and calls the rest. To make a log or an end of
+//! one, `start_log` and `retire`, takes both.
 //! Allocation: the writer and its buffer while there is a log, and the list in `files`, from the
 //! `gpa` of each call.
 
@@ -78,7 +81,8 @@ pub const Disk = struct {
     log_segment_bytes_max: u64,
     pages: PageManager,
     log: ?*Log,
-    /// With a log: what page 0 names, or will once a failed sync is repaired.
+    /// With a log: what page 0 names, or will once a failed sync is repaired. Changed atomically,
+    /// for the one who has the turn looks how long the log is.
     needed_from: Lsn,
     failed: bool,
     /// This process has seen a sync of page 0 succeed. One that it only read may be on the disk
@@ -152,13 +156,14 @@ pub const Disk = struct {
         assert(!self.failed);
         if (self.log != null) return;
         const start_lsn = self.pages.log_start_lsn;
+        assert(self.needed_from <= start_lsn);
         // Before an old log goes: page 0 may name it on the disk.
         if (!self.is_page0_sure) try self.detach(io, start_lsn);
         const log = try self.create_log(io, gpa, start_lsn);
         self.log_use.lockUncancelable(io);
         self.log = log;
         self.log_use.unlock(io);
-        self.needed_from = start_lsn;
+        @atomicStore(Lsn, &self.needed_from, start_lsn, .monotonic);
         // From here on page 0 may name the log, whether it says so or not.
         errdefer self.failed = true;
 
@@ -208,10 +213,10 @@ pub const Disk = struct {
     fn note_segment(self: *Disk, io: Io, gpa: Allocator, log: *const Log) Error!void {
         const current = log.writer.current;
         assert(current.index >= 1);
-        if (self.files.newest() == current.index) return; // Only this thread changes it.
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
 
+        if (self.files.newest() == current.index) return;
         try self.files.add(gpa, log.dir, current.index, current.first_lsn);
         assert(self.files.newest() == current.index);
     }
@@ -260,7 +265,7 @@ pub const Disk = struct {
     /// LSN of the commit, which `sync_commits` makes durable. After an error the commit has
     /// not happened, but only once `failed` is false again: until then a crash may bring it back.
     pub fn append_commit(self: *Disk, io: Io, gpa: Allocator, first_lsn: Lsn) Error!Lsn {
-        assert(first_lsn >= self.needed_from);
+        assert(first_lsn >= @atomicLoad(Lsn, &self.needed_from, .monotonic));
         assert(!self.failed);
         const log = self.log.?;
         assert(first_lsn < log.writer.next_lsn);
@@ -282,7 +287,7 @@ pub const Disk = struct {
             assert(!self.failed);
             return false;
         };
-        assert(log.writer.live_count >= 1);
+        assert(log.writer.options.segments_max == segments_max);
         if (@atomicLoad(bool, &log.writer.failed, .acquire)) self.failed = true;
         return self.failed;
     }
@@ -291,13 +296,13 @@ pub const Disk = struct {
     pub fn sync_log(self: *Disk, io: Io) Error!void {
         assert(!self.failed);
         const log = self.log orelse return; // `open` has synced the one that it writes back.
-        assert(self.needed_from <= log.writer.next_lsn);
+        assert(log.writer.last_lsn < log.writer.next_lsn);
         self.note_failure(log.writer.sync(io)) catch |err| return map(err);
     }
 
     /// The commit at `lsn` and those before it are durable. One sync does for all who wait here at
-    /// a time. For anyone who holds `log_use`, or for whom `Store.finishing` keeps the log: it runs
-    /// beside the one who has the turn.
+    /// a time. For anyone who holds `log_use` or `Store.moving`, or for whom `Store.finishing`
+    /// keeps the log: it runs beside the one who has the turn.
     pub fn sync_commits(self: *Disk, io: Io, lsn: Lsn) Error!void {
         assert(lsn >= frame.lsn_first);
         const log = self.log orelse return; // The page file has them.
@@ -315,11 +320,22 @@ pub const Disk = struct {
         return result;
     }
 
-    /// Bytes of log since `needed_from`.
+    /// Bytes of log since `needed_from`. For whoever has the turn or holds `Store.moving`.
     pub fn log_length(self: *const Disk) u64 {
         const log = self.log orelse return 0;
-        assert(self.needed_from <= log.writer.next_lsn);
-        return log.writer.next_lsn - self.needed_from;
+        const needed_from = @atomicLoad(Lsn, &self.needed_from, .monotonic);
+        const next_lsn = @atomicLoad(Lsn, &log.writer.next_lsn, .monotonic);
+        assert(needed_from <= next_lsn);
+        return next_lsn - needed_from;
+    }
+
+    /// The log goes on in a new segment, so that `advance` can delete all that is there now.
+    pub fn cut_log(self: *Disk, io: Io, gpa: Allocator) Error!void {
+        assert(!self.failed);
+        const log = self.log.?;
+        assert(log.writer.next_lsn > self.needed_from);
+        self.note_failure(log.writer.start_segment(io)) catch |err| return map(err);
+        try self.note_segment(io, gpa, log);
     }
 
     /// The page file gets room for `count` pages. A sync that failed before does not matter any
@@ -348,17 +364,15 @@ pub const Disk = struct {
     }
 
     /// The log is needed only from `lsn` on, where a frame starts or the log ends: every version
-    /// before is in the page file, durable. Page 0 says so, then the segments before it go.
-    pub fn advance(self: *Disk, io: Io, gpa: Allocator, lsn: Lsn) Error!void {
+    /// before is in the page file, durable. Page 0 says so, then the segments before it go. The one
+    /// with `lsn` in it stays.
+    pub fn advance(self: *Disk, io: Io, lsn: Lsn) Error!void {
         assert(lsn >= self.needed_from);
-        assert(!self.failed);
         const log = self.log.?;
-        assert(lsn <= log.writer.next_lsn);
-        self.note_failure(log.writer.start_segment(io)) catch |err| return map(err);
-        try self.note_segment(io, gpa, log);
+        assert(lsn <= @atomicLoad(Lsn, &log.writer.next_lsn, .monotonic));
         self.pages.set_wal_lsn(io, lsn) catch |err| return map(err);
         self.pages.sync(io) catch |err| return map(err);
-        self.needed_from = lsn;
+        @atomicStore(Lsn, &self.needed_from, lsn, .monotonic);
         self.forget(io, lsn);
         _ = log.reclaim.below(io, lsn) catch |err| return map(err);
     }

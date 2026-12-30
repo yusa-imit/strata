@@ -57,7 +57,8 @@
 //! nothing, and no allocator is stored: `deinit` takes the same `gpa` back. `io` is per call
 //! (ADR-0001). Thread-safety: one caller at a time appends (`append`, `append_parts`, `settle`,
 //! `start_segment`, `sync`, `position`). `commit` may be called by anyone at any time, also while
-//! that one appends (group commit, see `group_commit.zig`). An `append` waits for a running sync
+//! that one appends (group commit, see `group_commit.zig`), and so may `live`, and
+//! `segments_reclaimed` by the one who deletes segments. An `append` waits for a running sync
 //! only where it rotates or, under `commit_frames`, where it syncs itself. Whoever commits says
 //! up to which LSN, so it has to be told that by the one who appended. `deinit` overlaps nothing.
 //! `commit` allocates nothing and has no batch buffer: `append` writes through, so
@@ -140,6 +141,9 @@ const Room = struct {
 };
 
 const Opened = struct { current: segment.Segment, offset: u64, live_count: u32 };
+
+/// `count` segments with contiguous indices, up to `newest`, which starts at `newest_lsn`.
+pub const Live = struct { newest: u32, newest_lsn: Lsn, count: u32 };
 
 fn options_check(options: Options) void {
     assert(options.segments_max >= 1);
@@ -242,6 +246,8 @@ pub const Writer = struct {
     current: segment.Segment,
     /// Live segments, the current one included.
     live_count: u32,
+    /// Held while `current` and `live_count` change, for whoever deletes segments meanwhile.
+    names: Io.Mutex,
     /// Where the next frame is written in `current`.
     offset: u64,
     /// LSN of the next frame.
@@ -303,6 +309,7 @@ pub const Writer = struct {
             .buf = buf,
             .current = opened.current,
             .live_count = opened.live_count,
+            .names = .init,
             .offset = opened.offset,
             .next_lsn = next_lsn,
             .last_lsn = tail.last_lsn,
@@ -336,14 +343,25 @@ pub const Writer = struct {
         return self.current.index - (self.live_count - 1);
     }
 
-    /// Records that a reclaim deleted the `count` oldest live segments, so a later rotation
-    /// may reuse their slots under `segments_max`. The current segment is never reclaimed:
-    /// `count < live_count`, a caller contract (asserted).
-    pub fn segments_reclaimed(self: *Writer, count: u32) void {
+    /// The live segments as they are now. For any thread; another one may follow at any time.
+    pub fn live(self: *Writer, io: Io) Live {
+        self.names.lockUncancelable(io);
+        defer self.names.unlock(io);
+
+        const newest = &self.current;
+        assert(newest.index >= self.live_count);
+        const first_lsn = newest.first_lsn;
+        return .{ .newest = newest.index, .newest_lsn = first_lsn, .count = self.live_count };
+    }
+
+    /// Records that a reclaim deleted the `count` oldest live segments, never the current one, so
+    /// a later rotation may reuse their slots under `segments_max`. For any thread.
+    pub fn segments_reclaimed(self: *Writer, io: Io, count: u32) void {
         assert(count >= 1);
+        self.names.lockUncancelable(io);
         assert(count < self.live_count);
         self.live_count -= count;
-        self.check_invariants();
+        self.names.unlock(io);
     }
 
     /// Where the next frame goes; see `Position`.
@@ -505,7 +523,7 @@ pub const Writer = struct {
 
     /// True once a sync has failed, unless a repair is under way.
     fn is_stuck(self: *const Writer) bool {
-        assert(self.live_count >= 1);
+        assert(self.buf.len == frame.frame_bytes_max);
         const failed = @atomicLoad(bool, &self.failed, .acquire);
         assert(failed or !self.repairing);
         return failed and !self.repairing;
@@ -640,7 +658,7 @@ pub const Writer = struct {
         assert(self.offset > segment.segment_header_size);
         assert(self.next_lsn > self.current.first_lsn);
         const seg_options = segment_options(self.options);
-        const index = try segment.index_next(self.current.index, self.live_count, seg_options);
+        const index = try segment.index_next(self.current.index, self.live(io).count, seg_options);
         try self.group.hold(io); // Nobody may be syncing the segment that is left.
         defer self.group.release(io);
 
@@ -660,7 +678,7 @@ pub const Writer = struct {
         assert(self.offset >= segment.segment_header_size);
         const is_empty = self.offset == segment.segment_header_size;
         const seg_options = segment_options(self.options);
-        const next = segment.index_next(self.current.index, self.live_count, seg_options);
+        const next = segment.index_next(self.current.index, self.live(io).count, seg_options);
         const index = if (is_empty) self.current.index else try next;
         try self.group.hold(io);
         defer self.group.release(io);
@@ -695,10 +713,13 @@ pub const Writer = struct {
             if (err == error.InputOutput) self.fail(error.InputOutput);
             return err;
         };
-        const previous = self.current;
-        self.current = next;
         self.offset = segment.segment_header_size;
         self.room.end = 0;
+        self.names.lockUncancelable(io);
+        defer self.names.unlock(io);
+
+        const previous = self.current;
+        self.current = next;
         self.live_count += 1;
         previous.close(io); // After the new segment is locked: no gap.
         assert(self.current.first_lsn == self.next_lsn);

@@ -1,16 +1,21 @@
 //! Moving committed pages from the log into the page file (ADR-0006 section 6), so that the log can
 //! be cut. The page file always holds the state of one commit, the one the log is needed from.
 //!
-//! How far: up to the last commit, or to the commit of the oldest reader if that is older. Every
-//! reader is at that commit or later, so none looks for an older version of a page than the one
-//! that is written, and none reads a page in the page file while it changes: whoever needs that
-//! page finds the version in the log until the write is done and synced. Commits that are not
-//! durable yet are made so before, for while the page file changes it is a mixture, which only the
-//! log can make whole again.
+//! How far: up to the last commit that everybody may see, or to the commit of the oldest reader if
+//! that is older. Every reader is at that commit or later, so none looks for an older version of a
+//! page than the one that is written, and none reads a page in the page file while it changes:
+//! whoever needs that page finds the version in the log until the write is done and synced. The
+//! commit is made durable before, if it is not, for while the page file changes it is a mixture,
+//! which only the log can make whole again.
 //!
-//! Only the one who has the turn to write calls these functions, except `drop_unseen`, which wants
-//! the lock of the page's shard held.
-//! Allocation: a list of the pages to write, from the store's `gpa`.
+//! Beside a writer: a transaction appends to the log and adds versions that are newer, and neither
+//! is any business of a write-back. So whoever finds that the log has become long moves the pages
+//! after its commit is through and the turn is given away, and only that one waits for it. One at a
+//! time: `Store.moving` is held by whoever changes the page file or page 0. Those who need all of
+//! it moved, or a new log, hold it as well as the turn, and take the turn first.
+//!
+//! `drop_unseen` wants the lock of the page's shard held.
+//! Allocation: a list of the pages to write, and one page, from the store's `gpa`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -42,48 +47,89 @@ pub fn drop_unseen(store: *Store, io: Io, shard: *Shard, id: u32) void {
     shard.frames.drop(store.gpa, .{ .id = id, .lsn = 0 });
 }
 
-/// After a commit: writes back when the log has become long. The commit does not depend on it, so a
-/// failure is noted and tried again when the log has grown by as much once more.
-pub fn after_commit(store: *Store, io: Io) void {
-    const disk = &store.disk.?;
+/// After a commit, with the turn: notes whether the log has become long. True if whoever has made
+/// the commit has to call `if_long` afterwards.
+pub fn note_length(store: *Store) bool {
+    const disk = store.on_disk() orelse return false;
     assert(store.writing);
-    if (disk.log_length() < store.write_back_at) return;
-    const upto = reach(store, io);
-    // With an old reader in the way little would be won for as many syncs.
-    if (upto < disk.needed_from + @divFloor(store.options.write_back_bytes, 2)) return;
-    if (advance(store, io)) |_| {
-        store.stats.write_back_error = null;
-        store.write_back_at = store.options.write_back_bytes;
-    } else |err| {
-        store.stats.write_back_error = err;
-        store.write_back_at = disk.log_length() + store.options.write_back_bytes;
-    }
+    assert(!store.handed);
+    if (disk.log_length() < @atomicLoad(u64, &store.write_back_at, .monotonic)) return false;
+    @atomicStore(bool, &store.is_log_long, true, .release);
+    return store.options.write_back_by == .committer;
 }
 
-/// The commit up to which versions may move to the page file.
+/// Writes back if the log is long, without the turn, and unless somebody does already. No commit
+/// depends on it, so a failure is noted and tried again when the log has grown by as much again.
+pub fn if_long(store: *Store, io: Io) void {
+    const disk = &store.disk.?;
+    assert(store.options.write_back_bytes >= 1);
+    if (!store.moving.tryLock()) return;
+    defer store.moving.unlock(io);
+
+    @atomicStore(bool, &store.is_log_long, false, .release);
+    const length = disk.log_length();
+    if (disk.log == null or length < store.write_back_at) return; // Somebody was faster.
+    // With an old reader in the way little would be won for as many syncs.
+    if (reach(store, io) < disk.needed_from + @divFloor(store.options.write_back_bytes, 2)) return;
+    const next = if (move(store, io)) |_| next: {
+        store.stats.write_back_error = null;
+        break :next store.options.write_back_bytes;
+    } else |err| next: {
+        store.stats.write_back_error = err;
+        break :next disk.log_length() + store.options.write_back_bytes;
+    };
+    assert(next >= store.options.write_back_bytes);
+    @atomicStore(u64, &store.write_back_at, next, .monotonic);
+}
+
+/// The commit up to which versions may move to the page file. It never goes back.
 fn reach(store: *Store, io: Io) Lsn {
+    assert(store.shards.len >= 1);
     store.mutex.lockUncancelable(io);
     defer store.mutex.unlock(io);
 
-    const oldest = store.snapshots.oldest() orelse return store.committed;
-    assert(oldest <= store.committed);
-    return oldest;
+    return reach_locked(store);
 }
 
-/// Writes back as far as the readers let it and cuts the log.
+fn reach_locked(store: *const Store) Lsn {
+    const next = store.snapshots.next;
+    assert(next <= store.committed);
+    const oldest = store.snapshots.oldest() orelse return next;
+    assert(oldest <= store.committed);
+    return @min(oldest, next); // A reader may be at a commit that not everybody sees yet.
+}
+
+/// For the one who has the turn: writes back as far as the readers let it and cuts the log, also
+/// where it has only just begun.
 pub fn advance(store: *Store, io: Io) Error!void {
     const disk = &store.disk.?;
     assert(store.writing);
     assert(!disk.failed);
+    store.moving.lockUncancelable(io);
+    defer store.moving.unlock(io);
+
     if (disk.log == null) return;
-    if (reach(store, io) < disk.needed_from) return; // The page file has all of it.
-    // From here until the next commit there is nothing to sync, so nobody's sync can fail either.
     try sync_commits(store, io);
-    const upto = reach(store, io);
-    // Somebody has begun to read meanwhile, at a commit that is no longer in the log.
-    if (upto < disk.needed_from) return;
-    try write_pages(store, io, upto);
-    try disk.advance(io, store.gpa, upto + frame.commit_point_size);
+    if (reach(store, io) < disk.needed_from) return; // The page file has all of it.
+    try disk.cut_log(io, store.gpa);
+    try move(store, io);
+    @atomicStore(bool, &store.is_log_long, false, .release);
+}
+
+/// Writes back as far as the readers let it, for whoever holds `Store.moving`. The log begins after
+/// that, and the segments that are not needed any more go.
+fn move(store: *Store, io: Io) Error!void {
+    const disk = &store.disk.?;
+    const upto = try begin_moving(store, io);
+    {
+        defer end_moving(store, io, upto);
+        if (upto < disk.needed_from) return; // The page file has all of it.
+        assert(upto >= frame.lsn_first);
+        assert(disk.log_length() >= frame.commit_point_size);
+        try disk.sync_commits(io, upto);
+        try write_pages(store, io, upto);
+    }
+    try disk.advance(io, upto + frame.commit_point_size);
     store.stats.write_backs += 1;
 }
 
@@ -106,7 +152,8 @@ pub fn repair(store: *Store, io: Io) Error!void {
     assert(store.disk.?.failed);
     assert(store.writing);
     if (!store.options.is_commit_synced) return error.Failed;
-    return finish(store, io);
+    try finish(store, io);
+    store.stats.repairs += 1;
 }
 
 /// Writes everything back and makes an end of the log. The way out after a failed sync as well.
@@ -114,19 +161,33 @@ pub fn repair(store: *Store, io: Io) Error!void {
 pub fn finish(store: *Store, io: Io) Error!void {
     const disk = &store.disk.?;
     assert(!store.handed);
+    store.moving.lockUncancelable(io);
+    defer store.moving.unlock(io);
+
     if (disk.log == null) return;
     if (!disk.has_failed()) {
         try sync_commits(store, io);
     } else if (store.options.is_commit_synced) {
         drop_lost(store, io);
     } else return error.Failed;
-    if (reach(store, io) < store.committed) return error.Failed;
-    try write_pages(store, io, store.committed);
-    assert(store.versions_count(io) == 0);
+    try write_all(store, io);
     try disk.retire(io, store.gpa);
     store.stats.write_backs += 1;
-    store.write_back_at = store.options.write_back_bytes;
+    @atomicStore(u64, &store.write_back_at, store.options.write_back_bytes, .monotonic);
+    @atomicStore(bool, &store.is_log_long, false, .release);
     assert(!disk.failed);
+}
+
+/// The page file gets every version, while nobody else reads, writes or moves anything. `Failed` if
+/// somebody reads an older commit.
+pub fn write_all(store: *Store, io: Io) Error!void {
+    const upto = try begin_moving(store, io);
+    defer end_moving(store, io, upto);
+
+    if (upto < store.committed) return error.Failed;
+    assert(upto == store.committed);
+    try write_pages(store, io, upto);
+    assert(store.versions_count(io) == 0);
 }
 
 /// Takes back the commits whose sync has failed. Everybody who made one knows, and nobody else has
@@ -150,42 +211,45 @@ fn drop_lost(store: *Store, io: Io) void {
 }
 
 /// Puts the state of commit `upto`, which is durable, into the page file, durable as well, and lets
-/// readers use it.
-pub fn write_pages(store: *Store, io: Io, upto: Lsn) Error!void {
+/// readers use it. Between `begin_moving` and `end_moving`.
+fn write_pages(store: *Store, io: Io, upto: Lsn) Error!void {
     const disk = &store.disk.?;
-    assert(upto <= store.committed);
+    assert(upto < frame.lsn_limit);
     var items: std.ArrayList(Item) = .empty;
     defer items.deinit(store.gpa);
+    const scratch = try store.gpa.alloc(u8, store.page_size);
+    defer store.gpa.free(scratch);
 
-    try begin_copying(store, io, upto);
-    defer end_copying(store, io, upto);
     try collect(store, io, upto, &items);
     std.mem.sort(Item, items.items, {}, item_less); // The file is written from front to back.
     const count = items.items.len;
     try disk.begin_pages(io, if (count == 0) 1 else items.items[count - 1].id + 1);
-    for (items.items) |item| try write_page(store, io, item);
+    for (items.items) |item| try write_page(store, io, item, scratch);
     try disk.sync_pages(io);
-    assert(reach(store, io) >= upto); // Nobody begins to read in the past.
+    assert(reach(store, io) == upto); // Nobody begins to read in the past.
     for (items.items) |item| settle(store, io, item);
     store.stats.pages_written_back += count;
 }
 
-/// The versions of commit `upto` stay, though its last reader may go meanwhile.
-fn begin_copying(store: *Store, io: Io, upto: Lsn) Error!void {
+/// Reads the commit that is to be moved, in one step with finding it: its versions stay, though
+/// its last reader may go meanwhile, and nobody begins to read an older one.
+fn begin_moving(store: *Store, io: Io) Error!Lsn {
     store.mutex.lockUncancelable(io);
     defer store.mutex.unlock(io);
 
-    assert(store.snapshots.next == store.committed);
+    const upto = reach_locked(store);
     assert(upto <= store.snapshots.next);
     try store.snapshots.begin(store.gpa, upto);
     assert(store.snapshots.oldest().? == upto);
+    return upto;
 }
 
-fn end_copying(store: *Store, io: Io, upto: Lsn) void {
+fn end_moving(store: *Store, io: Io, upto: Lsn) void {
     store.mutex.lockUncancelable(io);
     defer store.mutex.unlock(io);
 
     assert(store.snapshots.oldest().? == upto);
+    assert(upto <= store.snapshots.next);
     store.snapshots.end(upto);
 }
 
@@ -213,7 +277,7 @@ fn collect(store: *Store, io: Io, upto: Lsn, items: *std.ArrayList(Item)) Error!
 }
 
 /// Copies one version into the page file, from the cache or else from the log.
-fn write_page(store: *Store, io: Io, item: Item) Error!void {
+fn write_page(store: *Store, io: Io, item: Item, scratch: []u8) Error!void {
     const disk = &store.disk.?;
     assert(item.lsn >= 1);
     assert(item.at >= disk.needed_from);
@@ -222,7 +286,7 @@ fn write_page(store: *Store, io: Io, item: Item) Error!void {
     const cached = shard.frames.find(.{ .id = item.id, .lsn = item.lsn });
     const slot = if (cached) |slot| (if (shard.frames.is_ready(slot)) slot else null) else null;
     if (slot) |held| shard.frames.pin(held);
-    const bytes = if (slot) |held| shard.frames.bytes_of(held) else store.scratch;
+    const bytes = if (slot) |held| shard.frames.bytes_of(held) else scratch;
     shard.unlock(io);
     defer if (slot) |held| {
         store.release(io, .{ .id = item.id, .bytes = bytes, .slot = held });
@@ -243,7 +307,7 @@ fn settle(store: *Store, io: Io, item: Item) void {
 
     drop_unseen(store, io, shard, item.id);
     const oldest = shard.versions.oldest(item.id).?;
-    assert(oldest.lsn == item.lsn); // See `begin_copying`.
+    assert(oldest.lsn == item.lsn); // See `begin_moving`.
     assert(oldest.at == item.at);
     shard.versions.take_oldest(item.id);
     const now: Key = .{ .id = item.id, .lsn = 0 };

@@ -157,18 +157,25 @@ files. A segment that is deleted stays open until its last reader is done.
   a thread that commits in a loop does not starve the rest. Waiting has a timeout.
 
 **Write-back.** When a commit finds the log longer than `write_back_bytes`, the versions as of commit
-`T` go into the page file, `T` being the last commit or that of the oldest snapshot. No reader looks
-for an older version than those, and one that needs a page while it is being written finds its
-version in the log, so readers go on. The order:
+`T` go into the page file, `T` being the last commit that everybody may see or that of the oldest
+snapshot. No reader looks for an older version than those, and one that needs a page while it is
+being written finds its version in the log, so readers go on. The order:
 
-1. a sync of the log, if a commit is not durable yet;
-2. the images of commit `T`, into the page file, and a sync;
-3. a new segment, so that the old ones can go;
+1. a snapshot at `T`, so that its versions stay and nobody begins to read an older one;
+2. a sync of the log, if commit `T` is not durable yet;
+3. the images of commit `T`, into the page file, and a sync;
 4. page 0 with `wal_lsn` = the LSN after commit `T`, and a sync;
 5. the segments that end before that LSN are deleted.
 
-After 2 the page file is a mixture until 4, but the log from the old `wal_lsn` on has an image of
+After 3 the page file is a mixture until 4, but the log from the old `wal_lsn` on has an image of
 every page that was written, so recovery makes the state of the last commit out of any mixture.
+
+None of this needs the turn: a transaction appends to the log and adds versions that are newer than
+`T`, and the page file is no business of its own. So the commit that found the log long writes back
+when it is through, and only whoever made it waits, or somebody else does it who has nothing to do
+with commits (`Options.write_back_by`, `write_back_log`). A lock, `moving`, keeps it to one at a time, and
+apart from those who make a new log or an end of one. `checkpoint` has the turn as well: it makes
+every commit durable first and goes on in a new segment, so that all the old ones can go.
 
 ### 7. Failures and recovery
 
@@ -230,10 +237,11 @@ logs for their own.
   36,000 such states no commit was missing and nothing was there that was not committed. Breaking
   one rule of sections 3, 6 and 7 in the code, thirteen in turn, made a test fail each time.
 - `store_group_power_test.zig` does the same with up to five commits that wait for the disk at a time and
-  end in any order, and transactions on top of them, with a number in each commit that says which one
-  a reader or an image has.
+  end in any order, and transactions on top of them, some of them in the middle of a write-back, with
+  a number in each commit that says which one a reader or an image has.
 - `store_group_threads_test.zig` has six threads commit while one in twelve syncs fails. Whoever has an
-  acknowledgement must find at least that commit ever after.
+  acknowledgement must find at least that commit ever after. `zig build test-races` runs it, and
+  `store_threads_test.zig`, with the thread sanitizer.
 - `copy_power_test.zig` cuts the power at every change that a copy makes to the disk.
 - `store_threads_test.zig` has five readers check that all pages of a group carry one number while
   three writers change them, with a cache that is far too small.
