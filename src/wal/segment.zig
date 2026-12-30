@@ -58,6 +58,9 @@ const offset_index: u32 = 8;
 const offset_checksum: u32 = 12;
 const offset_first_lsn: u32 = 16;
 
+/// How many zeros `Segment.write_zeros` writes at a time.
+const zeros_chunk_size: u32 = 16384;
+
 /// Chunk of the all-zero scan of an unwritten file; the scan is bounded by the file limit.
 const scan_chunk_size: u32 = 65536;
 const scan_chunk_count_max: u32 = @intCast(@divExact(segment_bytes_limit, scan_chunk_size));
@@ -430,6 +433,21 @@ pub const Segment = struct {
         assert(offset <= segment_bytes_limit);
         assert(bytes.len <= segment_bytes_limit - offset);
         try self.file.writeAtAll(io, bytes, offset);
+    }
+
+    /// Writes zeros from `from` to `to`, behind the last frame, where they are unwritten space
+    /// (ADR-0003 section 8). Preconditions as for `append`.
+    pub fn write_zeros(self: *const Segment, io: Io, from: u64, to: u64) file.WriteError!void {
+        assert(from <= to);
+        assert(to <= segment_bytes_limit);
+        const zeros: *const [zeros_chunk_size]u8 = &@splat(0);
+        var at = from;
+        while (at < to) {
+            const size: usize = @intCast(@min(to - at, zeros.len));
+            try self.append(io, zeros[0..size], at);
+            at += size;
+        }
+        assert(at == to);
     }
 
     /// Current file length in bytes (header included).

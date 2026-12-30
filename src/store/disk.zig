@@ -49,6 +49,8 @@ const map = errors.map;
 pub const segments_max: u32 = 1 << 16;
 /// Images that go into one frame, unless the frame is full before.
 const images_max: u32 = 64;
+/// Zeros that the log writes ahead at a time. A commit of a few pages is about 12 KiB.
+const zeros_ahead: u32 = 1 << 20;
 
 /// A changed page on its way to the log.
 pub const Image = struct { id: u32, bytes: []u8 };
@@ -192,6 +194,7 @@ pub const Disk = struct {
             .tail_rule = .synced_frames,
             .segment_bytes_max = self.log_segment_bytes_max,
             .start_lsn = start_lsn,
+            .zeros_ahead = zeros_ahead,
         }) catch |err| return map(err);
         errdefer log.writer.deinit(io, gpa);
 

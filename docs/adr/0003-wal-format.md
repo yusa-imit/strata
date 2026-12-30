@@ -356,8 +356,22 @@ already holds a frame and `L + n > Options.segment_bytes_max`, the writer:
 
 A lone oversized frame may exceed the option. A file longer than `segment_bytes_limit = 2³²` is
 `Corrupted`, and `segment_bytes_max ≤ segment_bytes_limit − frame_bytes_max` is asserted.
-Preallocating and recycling segments are out of scope (plan 004); the zero-tail rule (§8) leaves
-room for them.
+Recycling segments is out of scope (plan 004); the zero-tail rule (§8) leaves room for it.
+
+**Zeros ahead.** A sync of a file that has grown writes more than the frames: the new length and
+where the new blocks are, which goes through the journal of the filesystem. Measured on ext4 with
+commits of 12 KiB: 190 µs, and 60 µs if the frames go into blocks that were written before. So a
+writer with `Options.zeros_ahead` puts that many zeros behind the log, whenever it has come to the
+end of the last ones. Real zeros, because blocks that are only reserved (`fallocate`) take the journal
+as well when they are written first.
+- To every reader they are unwritten space (§8), and a power cut may leave any part of them. Nothing
+  depends on them, so they have no sync of their own.
+- They cost as many writes as the frames. That pays for itself only while syncs are small, so the
+  writer waits until 8 of them were for fewer bytes than it would write. A log that is opened for a
+  few commits gets none, and neither does one with large commits.
+- They end at `segment_bytes_max` at the latest, so no segment is longer for them.
+- If the disk has no room for them, the file is cut back to the end of the log, and the frame has
+  what is left.
 
 ### 10. Checkpoint, redo, reclaim
 

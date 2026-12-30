@@ -6,7 +6,7 @@
 //! snapshot and lets go of what is before it (`wal/reclaim.zig`), and it does so when a sync has
 //! failed. What the records and snapshots stand for is a number, how many records there were. Many
 //! of both are longer than a frame may be here, so they are in parts (`wal/long_record.zig`). For a
-//! while the disk may also be full.
+//! while the disk may also be full. In two of three seeds the writer puts zeros behind the log.
 //! Before the cut the process may have been killed and started again a few times, and the cut may
 //! fall into the recovery after the last one. One of the disks is the start of the next round.
 //! Everything is reproducible from the seed. I/O goes through `std.testing.io`.
@@ -118,6 +118,8 @@ const Run = struct {
     joiner: long_record.Joiner,
     /// Number of the directory that holds the log the round starts from.
     base: u32,
+    /// `Options.zeros_ahead` of all writers.
+    zeros_ahead: u32,
     stats: Stats,
 
     fn init(run: *Run, seed: u64) !void {
@@ -136,6 +138,7 @@ const Run = struct {
             .snapshot_rest = 0,
             .joiner = .init(gpa, record_len_max),
             .base = 0,
+            .zeros_ahead = ([_]u32{ 0, 700, 5000 })[@intCast(seed % 3)],
             .stats = .{},
         };
         errdefer run.tmp.cleanup();
@@ -226,7 +229,10 @@ const Run = struct {
         run.replay(over, dir) catch |err| return run.excuse(err);
         try testing.expectEqual(run.records.items.len, run.replayed); // A kill loses nothing.
         var w: Writer = undefined;
-        Writer.init(&w, over, gpa, dir, options(.fsync)) catch |err| return run.excuse(err);
+        var writer_options = options(.fsync);
+        writer_options.zeros_ahead = run.zeros_ahead;
+        writer_options.zeros_after_syncs = 1;
+        Writer.init(&w, over, gpa, dir, writer_options) catch |err| return run.excuse(err);
         defer w.deinit(over, gpa);
 
         run.acknowledged = run.records.items.len; // `init` has made durable what it found,
