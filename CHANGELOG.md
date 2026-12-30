@@ -23,6 +23,10 @@ All notable changes to this project are documented in this file. The format foll
   somebody what it has read, before it is committed, has to call `Transaction.await_base` first.
   `Store.begin_read_last` is for a reader that will write later on top of just what it has read.
   `Transaction.commit_start` and `commit_finish` are the two halves of a commit.
+- A thread that makes small commits in a `store.Store` gets 1.6 times as many, and many threads get 1.2
+  to 1.3 times as many. The log has up to 1 MiB of zeros behind its end, so that a sync has the pages
+  to write and not the length of the file as well. `wal.writer.Options.zeros_ahead` does the same for
+  a log of your own.
 - A savepoint that is released no longer leaves copies of pages that the savepoint before it has
   kept already. A transaction with one savepoint around thousands of statements, each with its own,
   kept a copy of each page for each of them until the end.

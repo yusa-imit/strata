@@ -13,6 +13,9 @@
 //! (unless the policy is `.none`): a frame read back may never have been synced, so `init` of a
 //! log that it finds syncs it, and the directory, before it counts the frames in it as durable.
 //! `next_lsn < 2^63` always (`error.LsnExhausted` otherwise).
+//! Zeros: with `Options.zeros_ahead` the writer puts zeros behind the log before it gets there,
+//! because to write into a file is faster to sync than to make it longer (`zero_ahead`). They are
+//! unwritten space for every reader, in older segments too (section 8).
 //! Rotation (section 9): before an `n` byte frame, if the segment already holds a frame and
 //! `offset + n > segment_bytes_max`, the writer syncs the segment, creates `index + 1` with
 //! `first_lsn = next_lsn`, syncs the new file and then the directory, and only then writes the
@@ -103,6 +106,10 @@ pub const Options = struct {
     /// How long the first committer of a batch waits for more committers before it syncs.
     /// Zero syncs at once.
     group_commit_window: Io.Duration = .zero,
+    /// So many zeros are written behind the log at a time (see `Writer.zero_ahead`), once
+    /// `zeros_after_syncs` syncs have been for fewer bytes than that. 0 writes none.
+    zeros_ahead: u32 = 0,
+    zeros_after_syncs: u32 = 8,
     /// Pending bytes (`next_lsn - durable_lsn`) at which the leader skips the window. At least
     /// `frame_bytes_max`, so one full frame never waits.
     group_commit_bytes_max: u32 = frame.frame_bytes_max,
@@ -120,6 +127,17 @@ pub const SyncError = error{Failed} || file.SyncError;
 /// `Canceled` (part of `file.SyncError`) when the wait or the window was canceled.
 pub const CommitError = group_commit.Error;
 pub const Stats = group_commit.Stats;
+
+/// What `Writer.zero_ahead` knows of the space behind the log. Nothing depends on it but when the
+/// next zeros are written.
+const Room = struct {
+    /// The offset where the last zeros end.
+    end: u64,
+    /// The syncs since the log was at `since`, and the `durable_lsn` after the last one of them.
+    syncs: u32,
+    since: Lsn,
+    durable: Lsn,
+};
 
 const Opened = struct { current: segment.Segment, offset: u64, live_count: u32 };
 
@@ -243,6 +261,7 @@ pub const Writer = struct {
     /// `start_segment` was called after that, and the caller writes what it needs once more:
     /// frames are taken and synced, but `durable_lsn` stays and nobody else can commit.
     repairing: bool,
+    room: Room,
     /// Leader/follower state of `commit`.
     group: group_commit.Group,
     stats: Stats,
@@ -277,6 +296,7 @@ pub const Writer = struct {
         errdefer opened.current.close(io);
 
         const frame_bytes = opened.offset - segment.segment_header_size;
+        const next_lsn = opened.current.first_lsn + frame_bytes;
         target.* = .{
             .dir = dir,
             .options = options,
@@ -284,13 +304,14 @@ pub const Writer = struct {
             .current = opened.current,
             .live_count = opened.live_count,
             .offset = opened.offset,
-            .next_lsn = opened.current.first_lsn + frame_bytes,
+            .next_lsn = next_lsn,
             .last_lsn = tail.last_lsn,
             .after_commit_point = false, // Whatever the last frame is, it was just synced.
             .durable_lsn = tail.last_lsn,
             .settled_lsn = 0,
             .failed = false,
             .repairing = false,
+            .room = .{ .end = 0, .syncs = 0, .since = next_lsn, .durable = tail.last_lsn },
             .group = .{},
             .stats = .{},
         };
@@ -435,11 +456,44 @@ pub const Writer = struct {
     fn write_frame(self: *Writer, io: Io, image: []const u8) file.WriteError!void {
         assert(image.len >= frame.frame_header_size);
         assert(image.len <= frame.frame_bytes_max);
+        try self.zero_ahead(io, self.offset + image.len);
         try self.current.append(io, image, self.offset);
         const lsn = self.next_lsn;
         self.offset += image.len;
         @atomicStore(Lsn, &self.next_lsn, lsn + image.len, .monotonic);
         @atomicStore(Lsn, &self.last_lsn, lsn, .release); // Last: it says that the frame is there.
+    }
+
+    /// Before the frame that ends at offset `end` is written: puts `Options.zeros_ahead` zeros
+    /// behind it, if none are left and the last syncs were small. A sync of a file that has grown
+    /// has its length to write too, and where the new blocks are, which takes a filesystem with a
+    /// journal several times as long as the frames themselves. With large syncs that matters less
+    /// than to write everything twice.
+    ///
+    /// A disk without room for them is no error here: they are taken away again for the frame.
+    fn zero_ahead(self: *Writer, io: Io, end: u64) Io.Cancelable!void {
+        const bytes = self.options.zeros_ahead;
+        const room = &self.room;
+        assert(end > self.offset);
+        if (bytes == 0 or self.options.sync_policy == .none) return;
+        const durable_lsn = self.durable();
+        if (durable_lsn != room.durable) room.syncs += 1;
+        room.durable = durable_lsn;
+        if (end <= room.end) return;
+        const is_worth_it = room.syncs >= self.options.zeros_after_syncs;
+        if (!is_worth_it and self.next_lsn - room.since < bytes) return; // Too early to tell.
+        room.* = .{ .end = 0, .syncs = 0, .since = self.next_lsn, .durable = durable_lsn };
+        const to = @min(end + bytes, self.options.segment_bytes_max);
+        if (!is_worth_it or to <= end) return;
+
+        room.end = to;
+        self.current.write_zeros(io, end, to) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            self.current.file.setLength(io, self.offset) catch |other| {
+                if (other == error.Canceled) return error.Canceled;
+            };
+        };
+        assert(self.room.end > self.offset);
     }
 
     /// The LSN of the last frame known durable, or 0. For any thread.
@@ -644,6 +698,7 @@ pub const Writer = struct {
         const previous = self.current;
         self.current = next;
         self.offset = segment.segment_header_size;
+        self.room.end = 0;
         self.live_count += 1;
         previous.close(io); // After the new segment is locked: no gap.
         assert(self.current.first_lsn == self.next_lsn);
@@ -718,6 +773,7 @@ test {
     _ = @import("writer_fault_test.zig");
     _ = @import("writer_commit_test.zig");
     _ = @import("writer_parts_test.zig");
+    _ = @import("writer_zeros_test.zig");
     _ = @import("tail_rule_test.zig");
     _ = @import("group_commit.zig");
 }
