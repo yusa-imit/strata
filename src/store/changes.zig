@@ -6,6 +6,9 @@
 //! without the note: `page_count u32`, `free_head u32`, `free_count u32`; `pages_count u32`; and
 //! each changed page as a `Delta`, in ascending order of the ids.
 //!
+//! Changes that are too many for one piece come in parts, and each part is laid out like that, with
+//! the meta page as it is after the last one.
+//!
 //! A page that the last commit does not use may have other bytes in each of the stores: nobody
 //! reads them, and a copy (`stream.zig`) leaves them out. So a page that was allocated is told in
 //! whole, and only one that the last commit uses by how it differs from there.
@@ -34,6 +37,12 @@ const version: u32 = 1;
 const head_words = 6;
 const head_size: u32 = head_words * 4;
 
+/// The least that a part can be told to take, so that any page has room in it.
+pub fn part_bytes_min(page_size: u32) u32 {
+    assert(header.page_size_valid(page_size));
+    return head_size + delta.bytes_max(page_size);
+}
+
 /// See `Transaction.write_changes`.
 pub fn write(
     tx: *Transaction,
@@ -42,35 +51,99 @@ pub fn write(
     out: *std.ArrayList(u8),
     bytes_max: usize,
 ) WriteError!bool {
-    const store = tx.store;
-    assert(store.writing);
     assert(bytes_max > head_size);
-    const ids = try changed_ids(tx);
-    defer store.gpa.free(ids);
-    const scratch = try store.gpa.alloc(u8, store.page_size);
-    defer store.gpa.free(scratch);
-
-    const start = out.items.len;
-    try out.appendNTimes(gpa, 0, head_size);
-    var pages_count: u32 = 0;
-    for (ids) |id| {
-        // Left over from before a savepoint that was rolled back: no page is there now.
-        if (id >= tx.meta.page_count) break;
-        if (try write_page(tx, io, gpa, out, id, scratch)) pages_count += 1;
-        if (out.items.len - start > bytes_max) return error.ChangesTooLong;
-    }
-    const meta = tx.meta;
-    if (pages_count == 0 and !try meta_has_changed(tx, io)) {
-        out.shrinkRetainingCapacity(start);
-        return false;
-    }
-    const words: [head_words]u32 =
-        .{ version, store.page_size, meta.page_count, meta.head(), meta.free_count, pages_count };
-    for (words, 0..) |word, index| {
-        std.mem.writeInt(u32, out.items[start + 4 * index ..][0..4], word, .little);
-    }
-    return true;
+    var parts: Parts = try .init(tx);
+    defer parts.deinit();
+    const has_changes = try parts.next(io, gpa, out, bytes_max);
+    if (!parts.is_over) return error.ChangesTooLong;
+    return has_changes;
 }
+
+/// See `Transaction.changes_in_parts`.
+pub const Parts = struct {
+    tx: *Transaction,
+    /// The pages that may have changed. The ones from `index` on have not been told yet.
+    ids: []const u32,
+    index: usize = 0,
+    /// Room for a page that is in the log.
+    scratch: []u8,
+    has_told: bool = false,
+    is_over: bool = false,
+
+    pub fn init(tx: *Transaction) Allocator.Error!Parts {
+        assert(tx.store.writing);
+        const ids = try changed_ids(tx);
+        errdefer tx.store.gpa.free(ids);
+        const scratch = try tx.store.gpa.alloc(u8, tx.store.page_size);
+        assert(ids.len == tx.pages.count());
+        return .{ .tx = tx, .ids = ids, .scratch = scratch };
+    }
+
+    pub fn deinit(self: *Parts) void {
+        assert(self.index <= self.ids.len);
+        assert(self.scratch.len == self.tx.store.page_size);
+        self.tx.store.gpa.free(self.scratch);
+        self.tx.store.gpa.free(self.ids);
+        self.* = undefined;
+    }
+
+    /// Appends the next part to `out`, `bytes_max` bytes at most. Returns false and appends nothing
+    /// if there is none, and `is_over` says so beforehand. With less than `part_bytes_min` bytes,
+    /// a page can be `ChangesTooLong`.
+    pub fn next(
+        self: *Parts,
+        io: Io,
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        bytes_max: usize,
+    ) WriteError!bool {
+        assert(bytes_max > head_size);
+        assert(self.tx.store.writing);
+        if (self.is_over) return false;
+        const tx = self.tx;
+        const meta = tx.meta;
+        const start = out.items.len;
+        errdefer out.shrinkRetainingCapacity(start);
+        try out.appendNTimes(gpa, 0, head_size);
+        var pages_count: u32 = 0;
+        // Behind the last page there can be some that are left over from before a savepoint that
+        // was rolled back: no page is there now.
+        while (self.index < self.ids.len and self.ids[self.index] < meta.page_count) {
+            const id = self.ids[self.index];
+            const end = out.items.len;
+            const has_changed = try write_page(tx, io, gpa, out, id, self.scratch);
+            if (out.items.len - start > bytes_max) {
+                if (pages_count == 0) return error.ChangesTooLong;
+                out.shrinkRetainingCapacity(end); // The first one of the next part.
+                break;
+            }
+            pages_count += @intFromBool(has_changed);
+            self.index += 1;
+        } else self.is_over = true;
+
+        const is_empty = pages_count == 0 and
+            (self.has_told or !try meta_has_changed(tx, io));
+        if (is_empty) {
+            assert(self.is_over);
+            out.shrinkRetainingCapacity(start);
+            return false;
+        }
+        self.has_told = true;
+        const words: [head_words]u32 = .{
+            version,
+            tx.store.page_size,
+            meta.page_count,
+            meta.head(),
+            meta.free_count,
+            pages_count,
+        };
+        for (words, 0..) |word, index| {
+            std.mem.writeInt(u32, out.items[start + 4 * index ..][0..4], word, .little);
+        }
+        assert(out.items.len - start <= bytes_max);
+        return true;
+    }
+};
 
 fn changed_ids(tx: *Transaction) Allocator.Error![]u32 {
     const ids = try tx.store.gpa.alloc(u32, tx.pages.count());
@@ -122,7 +195,7 @@ fn meta_has_changed(tx: *Transaction, io: Io) Error!bool {
 
 /// See `Transaction.apply_changes`.
 pub fn apply(tx: *Transaction, io: Io, bytes: []const u8) Error!void {
-    assert(tx.pages.count() == 0);
+    assert(tx.store.writing);
     assert(tx.points.level() == 0);
     if (bytes.len < head_size) return error.Corrupted;
     var words: [head_words]u32 = undefined;

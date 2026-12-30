@@ -404,12 +404,20 @@ pub const Transaction = struct {
         return changes.write(self, io, gpa, out, bytes_max);
     }
 
-    /// Makes the changes that `write_changes` has written, in a transaction that has made none.
-    /// `Corrupted` if this store did not have the same content before. After an error only
-    /// `rollback` is left.
+    /// As `write_changes`, for more than fits in one piece: each call of `next` appends a part. The
+    /// transaction must stay as it is until `deinit`.
+    pub fn changes_in_parts(self: *Transaction) Error!changes.Parts {
+        assert(self.state == .open);
+        assert(self.meta.page_count >= meta_page.page_count_min);
+        return .init(self);
+    }
+
+    /// Makes the changes that `write_changes` has written, in a transaction that has made none, or
+    /// those of one part of `changes_in_parts` after the other. `Corrupted` if this store did not
+    /// have the same content before. After an error only `rollback` is left.
     pub fn apply_changes(self: *Transaction, io: Io, bytes: []const u8) Error!void {
         assert(self.state == .open);
-        assert(self.pages.count() == 0);
+        assert(self.points.level() == 0);
         errdefer self.state = .failed;
         return changes.apply(self, io, bytes);
     }

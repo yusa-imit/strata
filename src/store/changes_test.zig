@@ -193,6 +193,85 @@ test "changes: more than the caller takes is an error, and the transaction goes 
     try tx.commit(io);
 }
 
+test "changes: parts make the same as all at once" {
+    for (0..20) |seed| try run_parts(seed);
+}
+
+fn run_parts(seed: u64) !void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    var one: Store = undefined;
+    try one.open_memory(gpa, fixtures.small);
+    defer one.close(io);
+    var other: Store = undefined;
+    try other.open_memory(gpa, fixtures.small);
+    defer other.close(io);
+
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    var parts_most: usize = 0;
+    assert(one.page_size == other.page_size);
+    for (0..20) |_| {
+        var tx: Transaction = undefined;
+        try fixtures.begin(&one, io, &tx);
+        try change_some(&tx, random, &ids);
+        var twin: Transaction = undefined;
+        try fixtures.begin(&other, io, &twin);
+        errdefer twin.rollback(io);
+        const least = changes.part_bytes_min(one.page_size);
+        const bytes_max = random.intRangeAtMost(usize, least, 5 * least);
+        const parts_count = try move_parts(&tx, &twin, bytes_max);
+        try tx.commit(io);
+        try twin.commit(io);
+        try expect_same(&one, &other);
+        parts_most = @max(parts_most, parts_count);
+    }
+    try testing.expect(parts_most > 1);
+}
+
+/// Makes the changes of `from` in `to`, and returns in how many parts.
+fn move_parts(from: *Transaction, to: *Transaction, bytes_max: usize) !usize {
+    var whole: std.ArrayList(u8) = .empty;
+    defer whole.deinit(gpa);
+    const has_changes = try from.write_changes(io, gpa, &whole, 1 << 24);
+    assert(from.store != to.store);
+    assert(bytes_max >= changes.part_bytes_min(from.store.page_size));
+    var parts = try from.changes_in_parts();
+    defer parts.deinit();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    var count: usize = 0;
+    while (try parts.next(io, gpa, &bytes, bytes_max)) : (count += 1) {
+        try testing.expect(bytes.items.len > 0 and bytes.items.len <= bytes_max);
+        try to.apply_changes(io, bytes.items);
+        bytes.clearRetainingCapacity();
+    }
+    assert(count <= from.pages.count() + 1);
+    try testing.expect(parts.is_over);
+    try testing.expectEqual(0, bytes.items.len);
+    try testing.expectEqual(has_changes, count > 0);
+    // One part is the same as what `write_changes` gives.
+    if (whole.items.len <= bytes_max) try testing.expect(count <= 1);
+    return count;
+}
+
+test "changes: a part without room for a page is an error" {
+    var store: Store = undefined;
+    try store.open_memory(gpa, fixtures.small);
+    defer store.close(io);
+    var tx: Transaction = undefined;
+    try fixtures.begin(&store, io, &tx);
+    defer tx.rollback(io);
+    _ = try fixtures.create(&tx, io, 1);
+    var parts = try tx.changes_in_parts();
+    defer parts.deinit();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    assert(30 < changes.part_bytes_min(store.page_size));
+    try testing.expectError(error.ChangesTooLong, parts.next(io, gpa, &bytes, 30));
+    try testing.expectEqual(0, bytes.items.len);
+}
+
 test "changes: whatever the bytes are, the store is whole afterwards" {
     var one: Store = undefined;
     try one.open_memory(gpa, fixtures.small);

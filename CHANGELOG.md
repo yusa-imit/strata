@@ -8,6 +8,9 @@ All notable changes to this project are documented in this file. The format foll
 ## [Unreleased]
 
 ### Added
+- `store.Transaction.changes_in_parts` tells what a transaction has changed in parts of a size that
+  the caller chooses, so that a large one can go to another store without being in memory as a whole.
+  `apply_changes` takes one part after the other.
 - `store.Transaction.read_at` reads a page as it was at a savepoint, while the transaction goes on
   changing it. So a query of an SQL database can go on with what it began with, while a function
   that it calls changes the same table.
