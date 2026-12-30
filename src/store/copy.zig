@@ -71,7 +71,7 @@ pub fn copy(
         const view = try snapshot.read(io, id);
         defer snapshot.release(io, view);
 
-        const is_stamped = store.disk != null; // Without a disk there was no need to.
+        const is_stamped = store.on_disk() != null; // Without a disk there was no need to.
         const image = if (is_stamped) view.bytes else buffer[0..store.page_size];
         if (!is_stamped) stamp(buffer[0..store.page_size], view, snapshot.lsn);
         target.write_image(io, @fromBackingInt(id), image) catch |err| return map(err);

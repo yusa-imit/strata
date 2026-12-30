@@ -18,8 +18,9 @@ const group_pages: u32 = 5;
 const writers: u32 = 6;
 const readers: u32 = 3;
 const commits_per_writer: u32 = 150;
-/// One in so many syncs fails.
-const failing_share: u32 = 12;
+/// One in so many syncs fails, and one takes a while.
+const failing_share: u32 = 40;
+const slow_share: u32 = 5;
 
 const Shared = struct {
     store: Store,
@@ -40,6 +41,8 @@ fn sync_file(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
     assert(real.vtable.fileSync != sync_file);
     assert(real.userdata == userdata);
     if (is_failing.load(.monotonic) and count % failing_share == 0) return error.InputOutput;
+    // So that much else happens meanwhile.
+    if (count % slow_share == 0) real.sleep(.fromMicroseconds(500), .awake) catch {};
     return real.vtable.fileSync(userdata, file);
 }
 
@@ -182,7 +185,7 @@ test "store threads: commits that wait together, while syncs fail" {
     shared.failures = .init(0);
     var options = fixtures.small;
     options.sync_policy = .fsync;
-    options.write_back_bytes = 64 * 1024;
+    options.write_back_bytes = 4 * 1024; // Most of the time somebody writes back.
     try shared.store.open(io, gpa, tmp.dir, fixtures.name, options);
     {
         defer shared.store.close(io);
@@ -191,6 +194,9 @@ test "store threads: commits that wait together, while syncs fail" {
         try check(shared, io);
         try testing.expect(shared.commits.load(.monotonic) > 100);
         try testing.expect(shared.failures.load(.monotonic) > 0);
+        const stats = shared.store.stats;
+        try testing.expect(stats.repairs > 0);
+        try testing.expect(stats.write_backs > stats.repairs);
     }
     try shared.store.open(io, gpa, tmp.dir, fixtures.name, options);
     defer shared.store.close(io);

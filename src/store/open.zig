@@ -67,6 +67,7 @@ fn init_memory(
         .page_size = page_size,
         .disk = null,
         .mutex = .init,
+        .moving = .init,
         .turn = .init,
         .writing = false,
         .waiting = 0,
@@ -78,6 +79,7 @@ fn init_memory(
         .shards = shards,
         .scratch = scratch,
         .write_back_at = options.write_back_bytes,
+        .is_log_long = false,
         .stats = .{},
     };
     target.check_invariants();
@@ -335,7 +337,7 @@ fn recover(store: *Store, io: Io) Error!void {
 
     const end_lsn = try read_log(store, io, dir, options, &scan);
     Recovery.sync_log(io, gpa, dir, options) catch |err| return map(err);
-    // From here on `write_pages` does what it does for any store.
+    // From here on `write_all` does what it does for any store.
     begin_at(store, if (scan.committed == 0) disk.pages.wal_lsn - 1 else scan.committed);
     var it = scan.latest.iterator();
     while (it.next()) |entry| {
@@ -343,8 +345,7 @@ fn recover(store: *Store, io: Io) Error!void {
         try versions.reserve(gpa, 1);
         versions.add(entry.key_ptr.*, store.committed, entry.value_ptr.*);
     }
-    try write_back.write_pages(store, io, store.committed);
-    assert(store.versions_count(io) == 0);
+    try write_back.write_all(store, io);
     try disk.detach(io, end_lsn + 1);
     disk.files.forget(io, null);
     is_open = false;

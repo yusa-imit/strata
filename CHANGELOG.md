@@ -27,6 +27,12 @@ All notable changes to this project are documented in this file. The format foll
   to 1.3 times as many. The log has up to 1 MiB of zeros behind its end, so that a sync has the pages
   to write and not the length of the file as well. `wal.writer.Options.zeros_ahead` does the same for
   a log of your own.
+- A `store.Store` goes on taking commits while its log is written back into the page file. Everybody
+  who wanted to write waited for that, 5 ms for every 4 MiB of log here, and longer after a large
+  commit. Now only whoever made the commit that found the log long does. Eight threads that commit
+  get 1.15 times as many commits, and 32 get 1.2 times as many. With `Options.write_back_by` set to
+  `.caller` no commit waits: somebody else calls `Store.write_back_log`. `wal.reclaim.Reclaim.below` may run
+  beside the one who appends to the log.
 - A savepoint that is released no longer leaves copies of pages that the savepoint before it has
   kept already. A transaction with one savepoint around thousands of statements, each with its own,
   kept a copy of each page for each of them until the end.

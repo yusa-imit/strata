@@ -4,6 +4,7 @@
 //!   zig build            - build library + CLI
 //!   zig build test       - run all unit tests and the tidy checks
 //!   zig build check      - compile the unit tests for any target, without running them
+//!   zig build test-races - run the tests with many threads under the thread sanitizer (Linux)
 //!   zig build bench      - run benchmarks (always built with `.fast`)
 //!   zig build docs       - generate API docs into zig-out/docs
 //!
@@ -17,27 +18,36 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const mod = addLibraryModule(b, target);
+    const mod = addLibraryModule(b, target, null);
     const exe = addCliExecutable(b, mod, target, optimize);
     addRunStep(b, exe);
 
     const test_step = b.step("test", "Run unit tests");
     const mod_tests = addTestStep(b, mod, exe, test_step);
     addCheckStep(b, mod);
+    addRacesStep(b, target);
     addTidyStep(b, test_step);
     addBenchStep(b, mod, target, test_step);
     addDocsStep(b, mod_tests);
 }
 
-/// Public library module — consumers `@import("strata")`.
-fn addLibraryModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+/// Public library module — consumers `@import("strata")`; or a private one with the sanitizer.
+fn addLibraryModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    sanitize_thread: ?bool,
+) *std.Build.Module {
     const options = b.addOptions();
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
-    return b.addModule("strata", .{
+    const settings: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .link_libc = sanitize_thread,
+        .sanitize_thread = sanitize_thread,
         .imports = &.{.{ .name = "build_options", .module = options.createModule() }},
-    });
+    };
+    if (sanitize_thread != null) return b.createModule(settings);
+    return b.addModule("strata", settings);
 }
 
 /// CLI executable (diagnostics, version, small utilities).
@@ -91,6 +101,18 @@ fn addCheckStep(b: *std.Build, mod: *std.Build.Module) void {
     const tests = b.addTest(.{ .name = "check", .root_module = mod });
     const check_step = b.step("check", "Compile the unit tests without running them");
     check_step.dependOn(&tests.step);
+}
+
+/// The tests with many threads under the thread sanitizer, which reports two that use the same
+/// memory without an order between them, whether anything went wrong this time or not.
+fn addRacesStep(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const tests = b.addTest(.{
+        .name = "races",
+        .root_module = addLibraryModule(b, target, true),
+        .filters = &.{"threads:"},
+    });
+    const races_step = b.step("test-races", "Run the tests with threads under the sanitizer");
+    races_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
 /// Tidy lint (Tiger Style mechanical checks) — always runs as part of `test`, together with

@@ -24,6 +24,8 @@ const images: u32 = 12;
 const Stats = struct {
     commits: u64 = 0,
     write_backs: u64 = 0,
+    /// Those of them that were not part of a commit.
+    write_backs_called: u64 = 0,
     sync_failures: u64 = 0,
     /// Images with the last commit, with an older one, and with the one of the last sync.
     newest: u64 = 0,
@@ -94,6 +96,7 @@ fn live(seed: u64, stats: *Stats) !void {
     life.options.is_commit_synced = false;
     life.options.write_back_bytes = 512 * random.intRangeAtMost(u64, 8, 200);
     life.options.transaction_pages_max = random.intRangeAtMost(u32, 1, 24);
+    if (random.boolean()) life.options.write_back_by = .caller;
     life.durable = 0;
     life.next_value = 1;
     life.commits = .empty;
@@ -157,6 +160,18 @@ fn process(life: *Life, dir: Io.Dir, random: std.Random, stats: *Stats) !void {
             const newest = life.newest();
             try store.checkpoint(over);
             life.durable = newest;
+        },
+        3, 4 => {
+            const is_due = store.is_write_back_due();
+            const write_backs = store.stats.write_backs;
+            store.write_back_log(over);
+            if (life.disk.is_off()) return error.InputOutput;
+            try testing.expect(!store.is_write_back_due());
+            if (!is_due) continue;
+            try testing.expectEqual(.caller, life.options.write_back_by);
+            try testing.expectEqual(write_backs + 1, store.stats.write_backs);
+            life.durable = life.newest();
+            stats.write_backs_called += 1;
         },
         else => {
             var tx: pages.Transaction = undefined;

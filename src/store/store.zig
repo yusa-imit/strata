@@ -17,8 +17,9 @@
 //! there, but readers see a commit only once it is durable.
 //!
 //! Thread-safety: every public call here may come from any thread. `mutex` guards `snapshots`,
-//! `committed`, `finishing` and the turn, each shard has a lock for its pages, and no call holds a
-//! lock while it reads or writes a file. `committed` changes only by the one who has the turn, who
+//! `committed`, `finishing` and the turn, each shard has a lock for its pages, and no call holds
+//! one of them while it reads or writes a file. For `moving` nobody waits but those who would do
+//! the same. `committed` changes only by the one who has the turn, who
 //! may therefore read it without the mutex. A `Snapshot` or `Transaction` belongs to one thread at
 //! a time.
 //! Cancelation: a request waits until a commit, a write-back, an open or a close is over; stopped
@@ -67,8 +68,13 @@ pub const Options = struct {
     /// Changed pages that a transaction keeps in memory; beyond, they wait in the log.
     transaction_pages_max: u32,
     sync_policy: file.SyncPolicy,
-    /// A commit that finds the log this long writes it back into the page file.
+    /// A commit that finds the log this long writes it back into the page file, once it is through
+    /// and beside others that read and write.
     write_back_bytes: u64,
+    /// Who writes it back: whoever has made that commit, or somebody who calls
+    /// `Store.write_back_log` once `Store.is_write_back_due`, for a program in which others wait
+    /// for whoever commits.
+    write_back_by: enum { committer, caller } = .committer,
     /// Size of the pieces the log is in.
     log_segment_bytes_max: u64,
     /// Whether a commit waits until it is on the disk. Without, it is there once `Store.sync` has
@@ -99,6 +105,8 @@ pub const Stats = struct {
     /// Pages that a transaction put into the log before its commit, for lack of room.
     pages_spilled: u64 = 0,
     write_backs: u64 = 0,
+    /// Those of them that made an end of a log whose sync had failed.
+    repairs: u64 = 0,
     pages_written_back: u64 = 0,
     /// Why the last write-back after a commit failed; null once one has worked again. The commit is
     /// as durable as any, the log just stays longer.
@@ -226,6 +234,9 @@ pub const Store = struct {
     page_size: u32,
     disk: ?disk_mod.Disk,
     mutex: Io.Mutex,
+    /// Held by whoever writes back, or makes a log or an end of one, for as long as that takes. If
+    /// somebody needs the turn as well, the turn is first.
+    moving: Io.Mutex,
     /// The turn to write was handed on.
     turn: Io.Condition,
     /// Somebody writes, or is about to: see `handed`.
@@ -247,8 +258,11 @@ pub const Store = struct {
     shards: []Shard,
     /// One page of the one who has the turn.
     scratch: []u8,
-    /// How long the log may get before a commit tries to write back.
+    /// How long the log may get before a commit tries to write back. Changed atomically by whoever
+    /// holds `moving`.
     write_back_at: u64,
+    /// The last commit found it that long, and nobody has begun to write back since. Atomic.
+    is_log_long: bool,
     stats: Stats,
 
     /// Opens the store in the file `name` of `dir`, creating it if `options` says so, and brings it
@@ -396,10 +410,30 @@ pub const Store = struct {
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
 
-        const disk = if (self.disk) |*disk| disk else return;
+        const disk = self.on_disk() orelse return;
         if (disk.has_failed()) return write_back.repair(self, io);
         try write_back.advance(self, io);
         assert(!disk.failed);
+    }
+
+    /// Whether a commit has found the log long since the last call of `write_back_log`.
+    pub fn is_write_back_due(self: *const Store) bool {
+        assert(self.shards.len >= 1);
+        assert(self.options.write_back_bytes >= 1);
+        return @atomicLoad(bool, &self.is_log_long, .acquire);
+    }
+
+    /// Moves what is in a log that has become long into the page file, as far as the readers let it
+    /// and beside whoever reads and writes. Returns at once if the log is short, or if another call
+    /// is at work. `Stats.write_back_error` says how the last one that did anything has ended.
+    pub fn write_back_log(self: *Store, io: Io) void {
+        assert(self.shards.len >= 1);
+        if (self.on_disk() == null) return;
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        write_back.if_long(self, io);
+        assert(self.options.write_back_bytes >= 1);
     }
 
     /// Every commit that was there when this was called is on the disk when it returns. Others may
@@ -408,7 +442,7 @@ pub const Store = struct {
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
 
-        const disk = if (self.disk) |*disk| disk else return;
+        const disk = self.on_disk() orelse return;
         // While it is held the log stays.
         disk.log_use.lockUncancelable(io);
         defer disk.log_use.unlock(io);
@@ -425,10 +459,18 @@ pub const Store = struct {
     /// have to be here.
     fn sync_upto(self: *Store, io: Io, lsn: Lsn) Error!void {
         assert(lsn < frame.lsn_limit);
-        assert(self.finishing >= 1 or self.writing);
+        assert(self.shards.len >= 1);
         if (!self.options.is_commit_synced) return;
-        const disk = if (self.disk) |*disk| disk else return;
+        const disk = self.on_disk() orelse return;
         return disk.sync_commits(io, lsn);
+    }
+
+    /// The disk, or null for a store in memory. To compare `disk` itself with null may read all of
+    /// it, which others change meanwhile.
+    pub fn on_disk(self: *Store) ?*disk_mod.Disk {
+        assert(self.shards.len >= 1);
+        assert(self.page_size >= header.page_size_min);
+        return if (self.disk) |*disk| disk else null;
     }
 
     /// Commit `lsn`, which `finishing` counts, is made durable and seen by everybody. After an
@@ -525,8 +567,7 @@ pub const Store = struct {
     pub fn read(self: *Store, io: Io, id: u32, upto: Lsn) Error!View {
         assert(upto < frame.lsn_limit);
         if (id == 0) return error.Corrupted; // Not a page of a caller, whatever it has read.
-        const disk = if (self.disk) |*disk| disk else null;
-        return self.shard_of(id).read(io, self.gpa, disk, id, upto);
+        return self.shard_of(id).read(io, self.gpa, self.on_disk(), id, upto);
     }
 
     pub fn release(self: *Store, io: Io, view: View) void {

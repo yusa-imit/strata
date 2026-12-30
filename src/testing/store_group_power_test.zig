@@ -2,7 +2,7 @@
 //! started and wait for the disk, in any order, while others write on top of them, others read,
 //! syncs fail, the process is killed, and at the end the power goes. The note of each commit is its
 //! number, so whatever is there says which commit it is. Now and then somebody begins to read while
-//! a sync is at work, and stays for some time.
+//! a sync is at work, and stays for some time, or somebody writes while a commit writes back.
 //!
 //! What must hold: a reader sees all of one commit, one that a power cut would leave, and never an
 //! older one than the last whose `commit_finish` has returned. A power cut leaves that one or a
@@ -39,6 +39,9 @@ const Stats = struct {
     /// Readers that have begun during a sync, and those of them that saw an older commit.
     readers: u64 = 0,
     readers_behind: u64 = 0,
+    /// Commits that have begun, and those of them that were through, during a write-back.
+    beside: u64 = 0,
+    beside_done: u64 = 0,
     /// Most commits that one sync was for.
     group_max: u64 = 0,
     /// Images with the last commit, and with an older one.
@@ -77,6 +80,10 @@ const Life = struct {
     /// Somebody who has begun to read in the middle of a sync, or will in the next one.
     reader: ?pages.Snapshot,
     is_reader_due: bool,
+    /// Somebody will write in the middle of the next write-back that leaves room for it.
+    is_writer_due: bool,
+    /// What went wrong there, but for a disk that is off.
+    beside_error: ?anyerror,
     next_value: u64,
     stats: *Stats,
 
@@ -98,7 +105,28 @@ const Life = struct {
             life.is_reader_due = false;
             life.reader = life.store.begin_read(io) catch return error.InputOutput;
         }
+        if (life.is_writer_due and !life.store.writing and life.flights_count < flights_max) {
+            // A write-back without the turn, for nobody else writes the page file.
+            const pages_file = life.store.disk.?.pages.file.handle;
+            if (file.handle == pages_file.handle) life.write_beside();
+        }
         return life.sync_inner(userdata, file);
+    }
+
+    fn write_beside(life: *Life) void {
+        assert(life.is_writer_due);
+        assert(life.beside_error == null);
+        life.is_writer_due = false;
+        const result = result: {
+            life.start() catch |err| break :result err;
+            life.stats.beside += 1;
+            if (life.random.boolean()) break :result;
+            life.finish_at(life.flights_count - 1) catch |err| break :result err;
+            life.stats.beside_done += 1;
+        };
+        result catch |err| if (!life.disk.is_off()) {
+            life.beside_error = err;
+        };
     }
 
     /// The reader still sees all of the commit that it began at.
@@ -187,7 +215,14 @@ const Life = struct {
     fn finish(life: *Life) !void {
         assert(life.flights_count >= 1);
         assert(life.flights_count <= flights_max);
-        const index = life.random.uintLessThan(u32, life.flights_count);
+        const result = life.finish_at(life.random.uintLessThan(u32, life.flights_count));
+        if (life.beside_error) |err| return err;
+        return result;
+    }
+
+    fn finish_at(life: *Life, index: u32) !void {
+        assert(index < life.flights_count);
+        assert(life.flights_count <= flights_max);
         const flight = &life.flights[index];
         const syncs = life.fio.sync_calls;
         const result = flight.tx.commit_finish(life.fio.io());
@@ -208,6 +243,7 @@ const Life = struct {
         const over = life.fio.io();
         assert(life.fio.plan.sync_fail_after == null);
         assert(!life.store.writing);
+        life.is_writer_due = false;
         try life.end_reader(); // Nobody can write again before it has gone.
         var late: pages.Transaction = undefined;
         const is_misled = life.flights_count > 0 and life.random.boolean();
@@ -270,6 +306,7 @@ const Life = struct {
         if (life.random.uintLessThan(u32, 8) == 0) {
             if (life.reader == null) life.is_reader_due = true else try life.end_reader();
         }
+        if (life.random.uintLessThan(u32, 4) == 0) life.is_writer_due = true;
         switch (life.random.uintLessThan(u32, 100)) {
             0...44 => if (life.flights_count < flights_max) try life.start(),
             45...79 => if (life.flights_count > 0) try life.finish(),
@@ -305,6 +342,7 @@ const Life = struct {
         }
         life.stats.write_backs += life.store.stats.write_backs;
         if (life.random.boolean()) return life.kill({});
+        life.is_writer_due = false;
         while (life.flights_count > 0) life.finish() catch |err| return life.kill(err);
         life.end_reader() catch |err| return life.kill(err);
         life.store.close(over);
@@ -317,6 +355,7 @@ const Life = struct {
         const calls = life.disk.calls;
         assert(life.flights_count <= flights_max);
         life.disk.cut_after = @min(cut_after, calls);
+        life.is_writer_due = false;
         for (life.flights[0..life.flights_count]) |*flight| {
             if (flight.tx.commit_finish(over)) |_| {} else |_| flight.tx.rollback(over);
         }
@@ -353,6 +392,8 @@ fn live(seed: u64, stats: *Stats) !void {
     life.flights_count = 0;
     life.reader = null;
     life.is_reader_due = false;
+    life.is_writer_due = false;
+    life.beside_error = null;
     life.next_value = 1;
     life.commits = .empty;
     life.stats = stats;

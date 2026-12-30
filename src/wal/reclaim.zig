@@ -25,8 +25,9 @@
 //! step 3 is through: what the failed sync has lost could be anywhere before `S`, and a log with
 //! damage in an older segment does not open.
 //!
-//! Allocation: none. The `Writer` is borrowed and must stay where it is. Only for the one who
-//! appends to it (`writer.zig`, thread-safety).
+//! Allocation: none. The `Writer` is borrowed and must stay where it is. `checkpoint` is only for
+//! the one who appends to it (`writer.zig`, thread-safety). `below` may run beside that one, but
+//! nothing else here meanwhile.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -79,29 +80,31 @@ pub const Reclaim = struct {
     /// after an error; it syncs a directory left unsynced.
     pub fn below(self: *Reclaim, io: Io, start_lsn: Lsn) Error!u32 {
         assert(start_lsn >= frame.lsn_first);
-        assert(start_lsn <= self.log.next_lsn);
         const log = self.log;
+        assert(start_lsn <= @atomicLoad(Lsn, &log.next_lsn, .monotonic));
+        const live = log.live(io); // Any that follow now are newer than `start_lsn`.
         var deleted: u32 = 0;
-        for (0..log.live_count) |_| { // Each pass deletes one of at most `live_count - 1`.
-            if (log.live_count == 1) break; // Only the active segment is left.
-            const index = log.oldest_index();
-            if (try self.first_lsn_of(io, index + 1) > start_lsn) break;
+        for (live.newest - (live.count - 1)..live.newest) |oldest| {
+            const index: u32 = @intCast(oldest);
+            const next = index + 1;
+            const is_last = next == live.newest;
+            const end = if (is_last) live.newest_lsn else try self.first_lsn_of(io, next);
+            if (end > start_lsn) break;
             var name: [segment.name_size]u8 = @splat(0);
             segment.format_name(index, &name);
             try log.dir.deleteFile(io, &name);
-            log.segments_reclaimed(1);
+            log.segments_reclaimed(io, 1);
             self.dir_dirty = true;
             deleted += 1;
             try self.sync_names(io);
         }
         try self.sync_names(io); // A deletion an earlier call could not sync.
-        assert(log.live_count >= 1);
+        assert(deleted < live.count);
         return deleted;
     }
 
     /// Makes a deletion durable, unless none is pending or the policy is `.none`.
     fn sync_names(self: *Reclaim, io: Io) file.SyncError!void {
-        assert(self.log.live_count >= 1);
         assert(self.log.options.segments_max >= 1);
         if (self.dir_dirty and self.log.options.sync_policy != .none) {
             try platform.sync_dir(io, self.log.dir);
@@ -109,12 +112,10 @@ pub const Reclaim = struct {
         self.dir_dirty = false;
     }
 
-    /// The first LSN of live segment `index`: from the writer for the current one (which it
-    /// holds locked), from its header otherwise.
+    /// The first LSN of live segment `index`, from its header. Not of the newest one, which the
+    /// writer holds locked.
     fn first_lsn_of(self: *const Reclaim, io: Io, index: u32) segment.OpenError!Lsn {
         assert(index >= 1);
-        assert(index <= self.log.current.index);
-        if (index == self.log.current.index) return self.log.current.first_lsn;
         const seg_options: segment.Options = .{
             .segments_max = self.log.options.segments_max,
             .sync_policy = self.log.options.sync_policy,

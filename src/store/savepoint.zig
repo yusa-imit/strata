@@ -231,7 +231,7 @@ fn restore(owner: *Transaction, io: Io, entry: Undo) Error!void {
 /// any content will do, but the log needs one.
 fn read_committed(owner: *Transaction, io: Io, id: u32, buf: []u8) Error!void {
     assert(buf.len == owner.store.page_size);
-    assert(owner.store.disk != null); // In memory no page is ever in the log.
+    assert(owner.store.on_disk() != null); // In memory no page is ever in the log.
     if (try owner.store.is_unwritten(io, id)) {
         @memset(buf, 0);
         header.poke_type(buf, @fromBackingInt(store_mod.page_type_min));
