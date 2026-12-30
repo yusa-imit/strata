@@ -1,7 +1,8 @@
 //! Random lives of a store with commits that overlap (ADR-0006 section 6): several have been
 //! started and wait for the disk, in any order, while others write on top of them, others read,
 //! syncs fail, the process is killed, and at the end the power goes. The note of each commit is its
-//! number, so whatever is there says which commit it is.
+//! number, so whatever is there says which commit it is. Now and then somebody begins to read while
+//! a sync is at work, and stays for some time.
 //!
 //! What must hold: a reader sees all of one commit, one that a power cut would leave, and never an
 //! older one than the last whose `commit_finish` has returned. A power cut leaves that one or a
@@ -35,6 +36,9 @@ const Stats = struct {
     /// Commits that such a failure has taken, and transactions that had read one of them.
     lost: u64 = 0,
     misled: u64 = 0,
+    /// Readers that have begun during a sync, and those of them that saw an older commit.
+    readers: u64 = 0,
+    readers_behind: u64 = 0,
     /// Most commits that one sync was for.
     group_max: u64 = 0,
     /// Images with the last commit, and with an older one.
@@ -61,6 +65,7 @@ const Life = struct {
     random: std.Random,
     disk: power_cut.Disk,
     fio: fault_io.FaultIo,
+    sync_inner: *const fn (?*anyopaque, Io.File) Io.File.SyncError!void,
     options: pages.Options,
     store: pages.Store,
     /// The pages of each commit, from number 0 on, the empty store.
@@ -69,6 +74,9 @@ const Life = struct {
     acknowledged: usize,
     flights: [flights_max]Flight,
     flights_count: u32,
+    /// Somebody who has begun to read in the middle of a sync, or will in the next one.
+    reader: ?pages.Snapshot,
+    is_reader_due: bool,
     next_value: u64,
     stats: *Stats,
 
@@ -78,6 +86,41 @@ const Life = struct {
         for (life.commits.items) |*map| map.deinit(gpa);
         life.commits.deinit(gpa);
         life.disk.deinit();
+    }
+
+    /// `fileSync` of `fio`: others go on while the disk is at work.
+    fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        const fio: *fault_io.FaultIo = @ptrCast(@alignCast(userdata));
+        const life: *Life = @fieldParentPtr("fio", fio);
+        assert(life.fio.vtable.fileSync == sync);
+        if (life.is_reader_due) {
+            assert(life.reader == null);
+            life.is_reader_due = false;
+            life.reader = life.store.begin_read(io) catch return error.InputOutput;
+        }
+        return life.sync_inner(userdata, file);
+    }
+
+    /// The reader still sees all of the commit that it began at.
+    fn end_reader(life: *Life) !void {
+        life.is_reader_due = false;
+        assert(life.acknowledged <= life.newest());
+        var snapshot = life.reader orelse return;
+        life.reader = null;
+        const over = life.fio.io();
+        defer snapshot.end(over);
+
+        const note = try snapshot.note(over);
+        assert(std.mem.allEqual(u8, note[8..], 0));
+        const number: usize = @intCast(std.mem.readInt(u64, note[0..8], .little));
+        try testing.expect(number <= life.newest());
+        var it = life.commits.items[number].iterator();
+        while (it.next()) |entry| {
+            const value = try pages.see(&snapshot, over, entry.key_ptr.*);
+            try testing.expectEqual(entry.value_ptr.*, value);
+        }
+        life.stats.readers += 1;
+        if (number < life.newest()) life.stats.readers_behind += 1;
     }
 
     fn newest(life: *const Life) usize {
@@ -165,6 +208,7 @@ const Life = struct {
         const over = life.fio.io();
         assert(life.fio.plan.sync_fail_after == null);
         assert(!life.store.writing);
+        try life.end_reader(); // Nobody can write again before it has gone.
         var late: pages.Transaction = undefined;
         const is_misled = life.flights_count > 0 and life.random.boolean();
         if (is_misled) try life.store.begin_write(&late, over, .none);
@@ -223,6 +267,9 @@ const Life = struct {
         const over = life.fio.io();
         assert(life.flights_count <= flights_max);
         assert(!life.store.writing);
+        if (life.random.uintLessThan(u32, 8) == 0) {
+            if (life.reader == null) life.is_reader_due = true else try life.end_reader();
+        }
         switch (life.random.uintLessThan(u32, 100)) {
             0...44 => if (life.flights_count < flights_max) try life.start(),
             45...79 => if (life.flights_count > 0) try life.finish(),
@@ -233,8 +280,9 @@ const Life = struct {
                 try testing.expectEqual(life.newest(), try life.number_seen());
             },
             93...95 => {
+                const is_alone = life.reader == null;
                 try life.store.checkpoint(over);
-                try testing.expectEqual(life.newest(), try life.number_seen());
+                if (is_alone) try testing.expectEqual(life.newest(), try life.number_seen());
             },
             else => try life.fail(),
         }
@@ -258,6 +306,7 @@ const Life = struct {
         life.stats.write_backs += life.store.stats.write_backs;
         if (life.random.boolean()) return life.kill({});
         while (life.flights_count > 0) life.finish() catch |err| return life.kill(err);
+        life.end_reader() catch |err| return life.kill(err);
         life.store.close(over);
     }
 
@@ -272,6 +321,9 @@ const Life = struct {
             if (flight.tx.commit_finish(over)) |_| {} else |_| flight.tx.rollback(over);
         }
         life.flights_count = 0;
+        life.is_reader_due = false;
+        if (life.reader) |*snapshot| snapshot.end(over);
+        life.reader = null;
         life.store.disk.?.close(over, gpa);
         life.store.deinit_memory();
         life.stats.kills += 1;
@@ -299,6 +351,8 @@ fn live(seed: u64, stats: *Stats) !void {
     life.options.transaction_pages_max = random.intRangeAtMost(u32, 1, 24);
     life.acknowledged = 0;
     life.flights_count = 0;
+    life.reader = null;
+    life.is_reader_due = false;
     life.next_value = 1;
     life.commits = .empty;
     life.stats = stats;
@@ -312,6 +366,8 @@ fn live(seed: u64, stats: *Stats) !void {
     }
     try life.disk.adopt(io, dir, "image");
     life.fio.init(io, .{ .write = .none, .read = .none, .after_calls = 0, .disk = &life.disk });
+    life.sync_inner = life.fio.vtable.fileSync;
+    life.fio.vtable.fileSync = Life.sync;
     life.disk.cut_after = random.intRangeAtMost(u32, 20, 900);
     for (0..20) |_| { // One process after the other.
         life.process(dir) catch |err| if (!life.disk.is_off()) return err;
