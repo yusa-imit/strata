@@ -80,6 +80,8 @@ pub fn advance(store: *Store, io: Io) Error!void {
     // From here until the next commit there is nothing to sync, so nobody's sync can fail either.
     try sync_commits(store, io);
     const upto = reach(store, io);
+    // Somebody has begun to read meanwhile, at a commit that is no longer in the log.
+    if (upto < disk.needed_from) return;
     try write_pages(store, io, upto);
     try disk.advance(io, store.gpa, upto + frame.commit_point_size);
     store.stats.write_backs += 1;

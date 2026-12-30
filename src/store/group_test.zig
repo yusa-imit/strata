@@ -8,6 +8,7 @@ const Io = std.Io;
 const testing = std.testing;
 const FaultIo = @import("../testing/fault_io.zig").FaultIo;
 const fixtures = @import("store_fixtures.zig");
+const Snapshot = fixtures.Snapshot;
 const Store = fixtures.Store;
 const Transaction = fixtures.Transaction;
 
@@ -65,6 +66,7 @@ const Fixture = struct {
 
     fn seen(self: *Fixture) !u64 {
         assert(self.id >= fixtures.page_id_first);
+        assert(self.fio.plan.read == .none);
         assert(self.store.snapshots.next >= 1);
         return fixtures.last(&self.store, self.over(), self.id);
     }
@@ -217,6 +219,54 @@ test "group: a write-back between two halves of a commit, and none that is left"
     try testing.expectEqual(2, try fixture.seen());
     try fixture.store.checkpoint(over);
     try testing.expectEqual(0, fixture.store.versions_count(over));
+}
+
+/// Somebody who begins to read while the disk is at work, where a commit has a sync to wait for.
+const Meanwhile = struct {
+    var store: ?*Store = null;
+    var reader: ?Snapshot = null;
+
+    fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        const fio: *FaultIo = @ptrCast(@alignCast(userdata));
+        assert(fio.plan.sync_fail_after == null);
+        if (store) |from| {
+            assert(reader == null);
+            reader = from.begin_read(io) catch return error.InputOutput;
+        }
+        store = null;
+        return fio.inner.vtable.fileSync(fio.inner.userdata, file);
+    }
+};
+
+test "group: a write-back while somebody begins to read what was there before the log" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const over = fixture.over();
+    // Opened again, it has the page in the page file, and no log until the next commit.
+    fixture.store.close(over);
+    var options = fixtures.patient();
+    options.sync_policy = .fsync;
+    try fixture.store.open(over, gpa, fixture.tmp.dir, fixtures.name, options);
+
+    fixture.fio.vtable.fileSync = Meanwhile.sync;
+    var first: Transaction = undefined;
+    try fixture.start(&first);
+    Meanwhile.store = &fixture.store;
+    try fixture.store.checkpoint(over);
+    var before = Meanwhile.reader.?;
+    const seen_before = fixtures.see(&before, over, fixture.id);
+    before.end(over);
+    try first.commit_finish(over);
+    try testing.expectEqual(0, try seen_before);
+    try testing.expectEqual(1, try fixture.seen());
+    try testing.expect(fixture.store.versions_count(over) > 0);
+
+    // The process ends here, and the next one still finds the commit in the log.
+    fixture.store.disk.?.close(over, gpa);
+    fixture.store.deinit_memory();
+    try fixture.store.open(over, gpa, fixture.tmp.dir, fixtures.name, options);
+    try testing.expectEqual(1, try fixture.seen());
 }
 
 test "group: in memory a commit has two halves as well" {
