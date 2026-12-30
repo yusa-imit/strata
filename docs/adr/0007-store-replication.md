@@ -45,6 +45,9 @@ for each changed page, the runs of bytes in which it differs from the last commi
 - **Each page has a CRC32C of what it is in the end.** If a store had anything else before, the
   result does not fit, and `apply_changes` is `Corrupted` before anything is committed. That is how
   copies that have drifted apart are found, at the first page where they meet.
+- **Large transactions come in parts.** `Transaction.changes_in_parts` gives one after the other, as
+  long as the caller likes, and `apply_changes` takes them in the same order in one transaction. So
+  neither side needs all of it in memory at once.
 - **LSNs and page checksums are not in it.** They belong to the log of each store. Two stores with
   the same content have different files.
 
@@ -90,8 +93,8 @@ part, and the log ends before the first that is not whole.
 
 - A page that moves its cells about, as a B+Tree does when it makes room, is almost told in whole. In
   the end the size follows the number of changed pages, not of changed rows.
-- A transaction has to be in memory as bytes to be told. `write_changes` takes the most that the caller
-  allows, and says `ChangesTooLong`.
+- `write_changes` has all changes in memory as bytes. It takes the most that the caller allows, and says
+  `ChangesTooLong`. For more there is `changes_in_parts`.
 - All machines have to have the same page size.
 
 ## Alternatives
