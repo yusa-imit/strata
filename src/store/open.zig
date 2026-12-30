@@ -72,6 +72,8 @@ fn init_memory(
         .waiting = 0,
         .handed = false,
         .committed = 0,
+        .finishing = 0,
+        .finished = .init,
         .snapshots = .empty,
         .shards = shards,
         .scratch = scratch,
@@ -92,11 +94,19 @@ pub fn open_memory(target: *Store, gpa: Allocator, options: Options) Error!void 
     try shard.frames.reserve(gpa, 1);
     const page = try gpa.alloc(u8, options.page_size);
     encode_initial_meta(page);
-    target.committed = 1;
+    begin_at(target, 1);
     shard.versions.add(id, target.committed, 0);
     shard.frames.adopt(gpa, .{ .id = id, .lsn = target.committed }, page);
     assert(shard.versions.count == 1);
     assert(target.disk == null);
+}
+
+/// Commit `lsn` is the last one, and everybody may see it. Nobody else is here yet.
+fn begin_at(store: *Store, lsn: Lsn) void {
+    assert(store.committed == 0);
+    assert(store.finishing == 0);
+    store.committed = lsn;
+    store.snapshots.advance(lsn);
 }
 
 fn encode_initial_meta(page: []u8) void {
@@ -143,7 +153,6 @@ pub fn open(
         .is_page0_sure = false,
         .lock = .init,
         .log_use = .init,
-        .is_commit_synced = options.is_commit_synced,
         .files = .empty,
         .page_end = pages.page_count,
     };
@@ -152,7 +161,7 @@ pub fn open(
 
     if (pages.wal_lsn == 0) {
         // The last commit is somewhere before; no snapshot has to know where.
-        target.committed = pages.log_start_lsn - 1;
+        begin_at(target, pages.log_start_lsn - 1);
     } else try recover(target, io);
     try check_meta(target, io);
 }
@@ -327,7 +336,7 @@ fn recover(store: *Store, io: Io) Error!void {
     const end_lsn = try read_log(store, io, dir, options, &scan);
     Recovery.sync_log(io, gpa, dir, options) catch |err| return map(err);
     // From here on `write_pages` does what it does for any store.
-    store.committed = if (scan.committed == 0) disk.pages.wal_lsn - 1 else scan.committed;
+    begin_at(store, if (scan.committed == 0) disk.pages.wal_lsn - 1 else scan.committed);
     var it = scan.latest.iterator();
     while (it.next()) |entry| {
         const versions = &store.shard_of(entry.key_ptr.*).versions; // Nobody else is here yet.

@@ -331,7 +331,7 @@ pub const Run = struct {
         const writing = try gpa.create(Writing);
         errdefer gpa.destroy(writing);
 
-        const had_failed = run.store.disk.?.failed;
+        const had_failed = run.store.disk.?.has_failed();
         try run.store.begin_write(&writing.tx, over, .none);
         if (had_failed) run.stats.repairs += 1;
         assert(!run.store.disk.?.failed);
@@ -445,7 +445,7 @@ pub const Run = struct {
             try testing.expectEqual(value, try fixtures.get(&writing.tx, over, id));
         }
         writing.tx.commit(over) catch |err| {
-            if (run.disk.is_off() or run.store.disk.?.failed) {
+            if (run.disk.is_off() or run.store.disk.?.has_failed()) {
                 run.open_end = try writing.pages.clone(gpa);
                 run.stats.uncertain += 1;
             }
@@ -521,7 +521,7 @@ fn holds(store: *Store, pages: *const Map) !bool {
     var snapshot = try store.begin_read(io);
     defer snapshot.end(io);
 
-    assert(snapshot.lsn == store.committed);
+    assert(snapshot.lsn == store.snapshots.next);
     assert(!store.writing);
     if (try used_count(&snapshot) != pages.count()) return false;
     var it = pages.iterator();
@@ -562,7 +562,7 @@ pub fn audit(store: *Store, over: Io, pages: *const Map) !void {
     defer snapshot.release(over, view);
 
     const meta = try meta_page.Meta.decode(view.bytes);
-    assert(snapshot.lsn == store.committed);
+    assert(snapshot.lsn == store.snapshots.next);
     assert(meta.free_count < meta.page_count);
     const seen = try gpa.alloc(bool, meta.page_count);
     defer gpa.free(seen);

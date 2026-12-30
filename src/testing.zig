@@ -52,7 +52,9 @@ test {
     _ = @import("testing/kv_power_test.zig");
     _ = @import("testing/log_power_test.zig");
     _ = @import("testing/store_power_test.zig");
+    _ = @import("testing/store_group_power_test.zig");
     _ = @import("testing/store_sync_power_test.zig");
+    _ = @import("testing/store_group_threads_test.zig");
     _ = @import("testing/store_threads_test.zig");
 }
 

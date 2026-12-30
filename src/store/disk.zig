@@ -8,14 +8,15 @@
 //! complete, and that the next log begins at `log_start_lsn`, past every LSN that was ever used.
 //!
 //! Order of syncs. A log is named by page 0 before its first commit, so a log that is missing is
-//! noticed. A commit is durable when `append_commit` returned: the images of its pages, then the
-//! `commit` frame, then one sync (`TailRule.synced_frames`). A page image goes to the page file
-//! only after that. `advance` moves `wal_lsn` forward only after the pages are synced, and deletes
-//! segments only after page 0 is. `retire` deletes the log only after page 0 says that it is not
-//! needed.
+//! noticed. A commit is the images of its pages, then the `commit` frame, and one sync makes it
+//! durable, together with all that are there by then (`TailRule.synced_frames`). A page image goes
+//! to the page file only after that. `advance` moves `wal_lsn` forward only after the pages are
+//! synced, and deletes segments only after page 0 is. `retire` deletes the log only after page 0
+//! says that it is not needed.
 //!
 //! Failures: after a failed sync of the log, or of the page 0 that names it, nobody knows what the
-//! disk has, and `failed` stays true until `retire` has made an end of that log. A failed sync of
+//! disk has, and `failed` stays true until `retire` has made an end of that log. When the sync was
+//! that of somebody without the turn, `has_failed` finds out. A failed sync of
 //! the page file is no harm to the log: the next attempt writes the same pages again.
 //!
 //! Thread-safety: `lock` guards `files` and `page_end`. `locate` and `read` may be called by
@@ -85,8 +86,6 @@ pub const Disk = struct {
     /// Held by whoever syncs the log without having the turn, and by whoever makes an end of it or
     /// a new one. Before `lock`, if both are.
     log_use: Io.Mutex,
-    /// Whether `append_commit` syncs.
-    is_commit_synced: bool,
     files: LogFiles,
     /// Pages that the page file has room for; `pages.page_count` for readers.
     page_end: u32,
@@ -255,7 +254,7 @@ pub const Disk = struct {
     }
 
     /// Commits all images since `first_lsn`, the LSN of the first frame with one, and returns the
-    /// LSN of the commit, once it is durable if `is_commit_synced`. After an error the commit has
+    /// LSN of the commit, which `sync_commits` makes durable. After an error the commit has
     /// not happened, but only once `failed` is false again: until then a crash may bring it back.
     pub fn append_commit(self: *Disk, io: Io, gpa: Allocator, first_lsn: Lsn) Error!Lsn {
         assert(first_lsn >= self.needed_from);
@@ -271,8 +270,18 @@ pub const Disk = struct {
         errdefer self.failed = true;
 
         try self.note_segment(io, gpa, log);
-        if (self.is_commit_synced) log.writer.sync(io) catch |err| return map(err);
         return lsn;
+    }
+
+    /// Whether a sync of the log has failed, perhaps one of somebody who does not have the turn.
+    pub fn has_failed(self: *Disk) bool {
+        const log = self.log orelse {
+            assert(!self.failed);
+            return false;
+        };
+        assert(log.writer.live_count >= 1);
+        if (@atomicLoad(bool, &log.writer.failed, .acquire)) self.failed = true;
+        return self.failed;
     }
 
     /// Everything in the log is durable, or `failed` is true.
@@ -283,7 +292,8 @@ pub const Disk = struct {
         self.note_failure(log.writer.sync(io)) catch |err| return map(err);
     }
 
-    /// The commit at `lsn` and those before it are durable. For anyone who holds `log_use`: it runs
+    /// The commit at `lsn` and those before it are durable. One sync does for all who wait here at
+    /// a time. For anyone who holds `log_use`, or for whom `Store.finishing` keeps the log: it runs
     /// beside the one who has the turn.
     pub fn sync_commits(self: *Disk, io: Io, lsn: Lsn) Error!void {
         assert(lsn >= frame.lsn_first);
@@ -293,11 +303,12 @@ pub const Disk = struct {
         log.writer.commit(io, lsn) catch |err| return map(err);
     }
 
-    /// Passes `result` on, and remembers it when the writer has failed for good.
+    /// Passes `result` on, and remembers it when the writer has failed for good. A sync of somebody
+    /// else may fail at any time, so after a success that is for the next call to notice.
     fn note_failure(self: *Disk, result: anytype) @TypeOf(result) {
         assert(self.log != null);
         assert(!self.failed);
-        if (self.log.?.writer.failed) self.failed = true;
+        if (result) |_| {} else |_| _ = self.has_failed();
         return result;
     }
 
