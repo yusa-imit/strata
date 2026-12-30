@@ -16,6 +16,13 @@ All notable changes to this project are documented in this file. The format foll
   that it calls changes the same table.
 
 ### Changed
+- Many threads that commit to a `store.Store` get far more commits than the disk has syncs. A commit
+  gives the turn to the next transaction before it waits for the disk, and one sync is for all who
+  wait by then. A commit is still durable when `Transaction.commit` returns, and readers see none
+  that is not. But a transaction can begin on top of one that is not durable yet: whoever tells
+  somebody what it has read, before it is committed, has to call `Transaction.await_base` first.
+  `Store.begin_read_last` is for a reader that will write later on top of just what it has read.
+  `Transaction.commit_start` and `commit_finish` are the two halves of a commit.
 - A savepoint that is released no longer leaves copies of pages that the savepoint before it has
   kept already. A transaction with one savepoint around thousands of statements, each with its own,
   kept a copy of each page for each of them until the end.

@@ -7,7 +7,7 @@
 //!
 //! What a reader finds here depends on the commit it reads at, not on when it asks: a commit adds
 //! versions that nobody looks for before `Store.committed` names it, and a version goes only when
-//! no snapshot can see it.
+//! no snapshot and no transaction can see it.
 //! Allocation: as `versions.zig` and `frames.zig` say.
 
 const std = @import("std");

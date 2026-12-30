@@ -101,12 +101,13 @@ settles two questions without any other mark:
 ### 4. Versions and snapshots
 
 A version of a page is `(LSN of its commit, LSN of its image)`. A snapshot is the LSN of the last
-commit when it began, and sees for each page the newest version that is not newer than itself, or
-the page file's when the log has none.
+durable commit when it began, and sees for each page the newest version that is not newer than
+itself, or the page file's when the log has none.
 
 A version goes when no snapshot can see it: when no reader is at a commit from its own up to that of
-the next newer version. Since a new snapshot is always at the last commit, that can only become true,
-never false again. In memory a version is 24 bytes; the bytes of its page need not be in memory.
+the next newer version, and none can begin there. A new snapshot is at the last commit that everybody
+may see (section 6) or at a later one, and that commit only moves forward, so this can only become
+true, never false again. In memory a version is 24 bytes; the bytes of its page need not be in memory.
 
 ### 5. Cache and locks
 
@@ -131,8 +132,18 @@ files. A segment that is deleted stays open until its last reader is done.
   written to the log as `page_images` frames and dropped. An image counts for nothing until a
   `commit` frame names it (its payload is the LSN of the transaction's first frame), so a rollback
   has nothing to undo, and a crash neither.
-- **Commit.** The images that the log does not have yet, then the `commit` frame, then one sync. Then
-  the versions are added, and last of all the commit becomes the newest one.
+- **Commit.** The images that the log does not have yet, then the `commit` frame. The versions are
+  added, and the commit becomes the one that the next transaction builds on, which gets the turn.
+  Then the commit waits for a sync. Once it is durable, everybody may see it. While one sync is under
+  way others write their commits, and the next sync is for all of them together (ADR-0003 §9), so
+  many threads get far more commits than the disk has syncs. `commit_start` and `commit_finish` are
+  the two halves.
+- **What is not durable yet.** Readers do not see it. The next transaction does, and if the sync
+  fails it cannot be committed either, since its frames come after the lost ones in the same log.
+  But its caller may have told somebody what it has read. So `commit` waits for the commit that the
+  transaction builds on also when it has changed nothing, and `await_base` is for whoever wants to
+  tell earlier. A reader that will write later on top of just what it has read cannot begin at an
+  older commit: `begin_read_last` begins at the last one and waits until that is durable.
 - **Savepoints.** While there is one, the first change of a page after it keeps what the page was:
   its bytes, or the LSN of its image, or that the transaction had not changed it. Going back puts
   that in place. If the log has a newer image of the page, the older content is logged again,
@@ -150,12 +161,13 @@ files. A segment that is deleted stays open until its last reader is done.
 for an older version than those, and one that needs a page while it is being written finds its
 version in the log, so readers go on. The order:
 
-1. the images of commit `T`, into the page file, and a sync;
-2. a new segment, so that the old ones can go;
-3. page 0 with `wal_lsn` = the LSN after commit `T`, and a sync;
-4. the segments that end before that LSN are deleted.
+1. a sync of the log, if a commit is not durable yet;
+2. the images of commit `T`, into the page file, and a sync;
+3. a new segment, so that the old ones can go;
+4. page 0 with `wal_lsn` = the LSN after commit `T`, and a sync;
+5. the segments that end before that LSN are deleted.
 
-After 1 the page file is a mixture until 3, but the log from the old `wal_lsn` on has an image of
+After 2 the page file is a mixture until 4, but the log from the old `wal_lsn` on has an image of
 every page that was written, so recovery makes the state of the last commit out of any mixture.
 
 ### 7. Failures and recovery
@@ -167,11 +179,12 @@ kernel has and the disk does not. Then the last images go into the page file, pa
 does. A crash on the way starts the same again. A torn tail is what `synced_frames` allows;
 damage before it is `Corrupted`.
 
-**After a failed sync of the log** nobody knows what the disk has. The commit reports the error, and
-the store will not write to that log again. The commits before it are safe, though: each had a sync
-of its own. So the next `begin_write` writes their images back into the page file and makes an end
-of the log. If that works, the failed commit has
-not happened, and nothing can bring it back. Until then a crash may still do so, because its frames
+**After a failed sync of the log** nobody knows what the disk has. Every commit that waited for it
+reports the error, and the store will not write to that log again. The commits that readers see are
+safe, though: a sync was for them that did not fail. So the next `begin_write` waits until all know,
+takes the versions of the lost commits away, writes the images of the others back into the page file
+and makes an end of the log. If that works, the failed commits have
+not happened, and nothing can bring them back. Until then a crash may still do so, because its frames
 may have reached the disk after all. Whoever gets an error from `commit` other than `NoSpaceLeft` or
 `OutOfMemory` must therefore treat it as open until the next `begin_write` succeeds. While somebody
 reads an older commit the repair cannot be done, and `begin_write` says `Failed`.
@@ -216,6 +229,11 @@ logs for their own.
   the next process still sees it. Each cut is opened in 17 of the states it may have left. In
   36,000 such states no commit was missing and nothing was there that was not committed. Breaking
   one rule of sections 3, 6 and 7 in the code, thirteen in turn, made a test fail each time.
+- `store_group_power_test.zig` does the same with up to five commits that wait for the disk at a time and
+  end in any order, and transactions on top of them, with a number in each commit that says which one
+  a reader or an image has.
+- `store_group_threads_test.zig` has six threads commit while one in twelve syncs fails. Whoever has an
+  acknowledgement must find at least that commit ever after.
 - `copy_power_test.zig` cuts the power at every change that a copy makes to the disk.
 - `store_threads_test.zig` has five readers check that all pages of a group carry one number while
   three writers change them, with a cache that is far too small.

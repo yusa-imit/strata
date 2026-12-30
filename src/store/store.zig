@@ -12,10 +12,15 @@
 //! recovers; `copy.zig` makes backups; `changes.zig` with `delta.zig`, and `stream.zig`, make
 //! another store the same (ADR-0007). A store in memory has no disk; all else is the same.
 //!
+//! Whoever commits gives the turn to the next writer before the disk has the commit, and then waits
+//! for it, so one sync does for all who commit at about the same time. The next writer goes on from
+//! there, but readers see a commit only once it is durable.
+//!
 //! Thread-safety: every public call here may come from any thread. `mutex` guards `snapshots`,
-//! `committed` and the turn, each shard has a lock for its pages, and no call holds a lock while it
-//! reads or writes a file. `committed` changes only by the one who has the turn, who may therefore
-//! read it without the mutex. A `Snapshot` or `Transaction` belongs to one thread at a time.
+//! `committed`, `finishing` and the turn, each shard has a lock for its pages, and no call holds a
+//! lock while it reads or writes a file. `committed` changes only by the one who has the turn, who
+//! may therefore read it without the mutex. A `Snapshot` or `Transaction` belongs to one thread at
+//! a time.
 //! Cancelation: a request waits until a commit, a write-back, an open or a close is over; stopped
 //! half-way, each would look like a disk that has failed (ADR-0006 section 8).
 //! Allocation: page buffers and tables from `gpa`, which must be thread-safe.
@@ -193,14 +198,14 @@ pub const Snapshot = struct {
         return stream.write(self, io, out);
     }
 
-    /// True while nothing has been committed since.
+    /// True while `Store.begin_read` would give no later commit.
     pub fn is_newest(self: *const Snapshot, io: Io) bool {
         const store = self.store;
         store.mutex.lockUncancelable(io);
         defer store.mutex.unlock(io);
 
         assert(self.lsn <= store.committed);
-        return self.lsn == store.committed;
+        return self.lsn >= store.snapshots.next;
     }
 
     /// Every view must be released before.
@@ -229,8 +234,14 @@ pub const Store = struct {
     /// on keeps a thread that commits in a loop from taking it again and again.
     waiting: u32,
     handed: bool,
-    /// The last commit.
+    /// The last commit, on which the next transaction builds. Those after `snapshots.next` are not
+    /// durable yet, or whoever made them has not woken up yet.
     committed: Lsn,
+    /// Those who wait until a commit is durable. While there is one the log stays, and what has
+    /// become of the commits after `snapshots.next` is not settled.
+    finishing: u32,
+    /// `finishing` is 0. Only the one who has the turn waits for it.
+    finished: Io.Condition,
     snapshots: Snapshots,
     /// The pages, by their ids; as many as a power of two.
     shards: []Shard,
@@ -274,6 +285,7 @@ pub const Store = struct {
     /// takes it from there: no commit is lost.
     pub fn close(self: *Store, io: Io) void {
         assert(!self.writing);
+        assert(self.finishing == 0);
         assert(self.snapshots.oldest() == null);
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
@@ -298,6 +310,7 @@ pub const Store = struct {
 
     pub fn check_invariants(self: *const Store) void {
         assert(self.committed < frame.lsn_limit);
+        assert(self.snapshots.next <= self.committed);
         assert(self.scratch.len == self.page_size);
         assert(self.writing or !self.handed);
         assert(self.shards.len <= shards_max);
@@ -305,20 +318,56 @@ pub const Store = struct {
         if (self.disk) |*disk| disk.check_invariants();
     }
 
-    /// The last commit, for as long as `Snapshot.end` is not called.
+    /// The last commit whose `Transaction.commit` has returned, or a later one that is as durable,
+    /// for as long as `Snapshot.end` is not called.
     pub fn begin_read(self: *Store, io: Io) error{OutOfMemory}!Snapshot {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        assert(self.committed >= frame.lsn_first);
-        try self.snapshots.begin(self.gpa, self.committed);
-        assert(self.snapshots.oldest().? <= self.committed);
-        return .{ .store = self, .lsn = self.committed };
+        const lsn = self.snapshots.next;
+        assert(lsn >= frame.lsn_first);
+        try self.snapshots.begin(self.gpa, lsn);
+        assert(self.snapshots.oldest().? <= lsn);
+        return .{ .store = self, .lsn = lsn };
+    }
+
+    /// As `begin_read`, but at the commit that a transaction would build on now, and waits until
+    /// that is durable. For somebody who reads first and writes later, if nobody else has.
+    pub fn begin_read_last(self: *Store, io: Io) Error!Snapshot {
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        const snapshot: Snapshot = begin: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+
+            const lsn = self.committed;
+            assert(lsn >= self.snapshots.next);
+            try self.snapshots.begin(self.gpa, lsn);
+            // The log can go when it has only what everybody may see, and nobody waits.
+            if (lsn == self.snapshots.next) return .{ .store = self, .lsn = lsn };
+            self.finishing += 1;
+            break :begin .{ .store = self, .lsn = lsn };
+        };
+        assert(snapshot.lsn >= frame.lsn_first);
+        const result = self.sync_upto(io, snapshot.lsn);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        // Whoever takes the lost commits back must not find a reader there.
+        if (result) |_| {} else |_| self.snapshots.end(snapshot.lsn);
+        self.note_finished(io, snapshot.lsn, result);
+        try result;
+        return snapshot;
     }
 
     /// Begins the one transaction that may write, on top of the last commit. Waits for its turn up
     /// to `timeout`, then `Timeout`; `Canceled` when the task is. `target` stays where it is until
     /// `commit` or `rollback`.
+    ///
+    /// That last commit may be on its way to the disk still. `Transaction.commit` waits for both,
+    /// but whoever tells somebody before what the transaction has read calls
+    /// `Transaction.await_base` first: a power cut can still take it away.
     pub fn begin_write(
         self: *Store,
         target: *Transaction,
@@ -333,7 +382,7 @@ pub const Store = struct {
 
         if (self.disk) |*disk| {
             // A sync has failed: before anything new is written, the old has to be safe.
-            if (disk.failed) try write_back.repair(self, io);
+            if (disk.has_failed()) try write_back.repair(self, io);
         }
         try target.begin(io, self);
         assert(self.writing);
@@ -348,7 +397,7 @@ pub const Store = struct {
         defer _ = io.swapCancelProtection(before);
 
         const disk = if (self.disk) |*disk| disk else return;
-        if (disk.failed) return write_back.repair(self, io);
+        if (disk.has_failed()) return write_back.repair(self, io);
         try write_back.advance(self, io);
         assert(!disk.failed);
     }
@@ -370,6 +419,63 @@ pub const Store = struct {
         assert(committed >= frame.lsn_first);
         assert(committed < frame.lsn_limit);
         try disk.sync_commits(io, committed);
+    }
+
+    /// For whoever `finishing` counts, or who has the turn: commit `lsn` is durable, if commits
+    /// have to be here.
+    fn sync_upto(self: *Store, io: Io, lsn: Lsn) Error!void {
+        assert(lsn < frame.lsn_limit);
+        assert(self.finishing >= 1 or self.writing);
+        if (!self.options.is_commit_synced) return;
+        const disk = if (self.disk) |*disk| disk else return;
+        return disk.sync_commits(io, lsn);
+    }
+
+    /// Commit `lsn`, which `finishing` counts, is made durable and seen by everybody. After an
+    /// error it is lost, but that shows only once somebody has begun to write.
+    pub fn finish_commit(self: *Store, io: Io, lsn: Lsn) Error!void {
+        assert(lsn >= 1);
+        const result = self.sync_upto(io, lsn);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        self.note_finished(io, lsn, result);
+        return result;
+    }
+
+    /// Under the mutex: one of those that `finishing` counts knows what has become of `lsn`.
+    fn note_finished(self: *Store, io: Io, lsn: Lsn, result: Error!void) void {
+        assert(self.finishing >= 1);
+        assert(lsn <= self.committed);
+        if (result) |_| self.snapshots.advance(lsn) else |_| {}
+        self.finishing -= 1;
+        if (self.finishing == 0) self.finished.signal(io);
+    }
+
+    /// For the one who has the turn, after a failed sync: once all who have waited for the disk
+    /// know, the last commit is the last one that everybody may see. Returns that.
+    pub fn forget_lost(self: *Store, io: Io) Lsn {
+        assert(!self.handed);
+        assert(self.disk.?.failed);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        while (self.finishing > 0) self.finished.waitUncancelable(io, &self.mutex);
+        assert(self.snapshots.next <= self.committed);
+        self.committed = self.snapshots.next; // From here on nobody has to wait for it.
+        return self.committed;
+    }
+
+    /// For the one who has the turn: the commit it builds on is durable, and everybody may see it.
+    pub fn await_base(self: *Store, io: Io, base: Lsn) Error!void {
+        assert(self.writing);
+        assert(base == self.committed);
+        try self.sync_upto(io, base);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        self.snapshots.advance(base);
+        assert(self.snapshots.next == base);
     }
 
     fn take_turn(self: *Store, io: Io, timeout: Io.Timeout) Error!void {
@@ -460,4 +566,5 @@ pub const Store = struct {
 test {
     _ = @import("store_test.zig"); // Contract tests live in their own files (800-line limit).
     _ = @import("log_files_test.zig");
+    _ = @import("group_test.zig");
 }

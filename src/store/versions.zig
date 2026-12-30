@@ -87,7 +87,8 @@ pub const Versions = struct {
     }
 
     /// Takes away one version of page `id` that no reader sees, and that none can see from now on,
-    /// and returns its commit; null when there is none. The newest one always stays.
+    /// and returns its commit; null when there is none. The newest one always stays, because the
+    /// next transaction builds on it.
     pub fn take_unseen(self: *Versions, id: u32, snapshots: *const Snapshots) ?Lsn {
         var newer = self.newest.get(id) orelse return null;
         for (0..self.count) |_| {
@@ -103,6 +104,19 @@ pub const Versions = struct {
             newer = index;
         }
         unreachable; // Proof: as in `find`.
+    }
+
+    /// Takes away the newest version of page `id` if its commit is after `lsn`, and returns that
+    /// commit, which has not come to be.
+    pub fn take_lost(self: *Versions, id: u32, lsn: Lsn) ?Lsn {
+        const newest = self.newest.getPtr(id) orelse return null;
+        const index = newest.*;
+        const node = self.nodes.items[index];
+        assert(node.lsn >= 1);
+        if (node.lsn <= lsn) return null;
+        if (node.older == none) assert(self.newest.remove(id)) else newest.* = node.older;
+        self.discard(index);
+        return node.lsn;
     }
 
     /// The oldest version of page `id`, or null when the page file's is the only one.
@@ -161,6 +175,7 @@ test "a reader sees the version of its own commit, and unseen ones go" {
     try snapshots.begin(gpa, 20);
     versions.add(7, 30, 29);
     versions.add(7, 40, 39);
+    snapshots.advance(40);
     try std.testing.expectEqual(null, versions.find(7, 5));
     try std.testing.expectEqual(null, versions.find(8, 40));
     try std.testing.expectEqual(19, versions.find(7, 20).?.at);
@@ -181,4 +196,32 @@ test "a reader sees the version of its own commit, and unseen ones go" {
     try std.testing.expectEqual(null, versions.oldest(7));
     try std.testing.expectEqual(0, versions.count);
     snapshots.end(20);
+}
+
+test "versions of commits that may still be lost: none before them goes, and they can" {
+    const gpa = std.testing.allocator;
+    var snapshots: Snapshots = .empty;
+    defer snapshots.deinit(gpa);
+    var versions: Versions = .empty;
+    defer versions.deinit(gpa);
+
+    try versions.reserve(gpa, 5);
+    versions.add(7, 10, 9);
+    snapshots.advance(10);
+    versions.add(7, 20, 19);
+    versions.add(7, 30, 29);
+    versions.add(8, 30, 28);
+    // The next reader may begin at 10, 20 or 30.
+    try std.testing.expectEqual(null, versions.take_unseen(7, &snapshots));
+    snapshots.advance(20);
+    try std.testing.expectEqual(10, versions.take_unseen(7, &snapshots).?);
+    try std.testing.expectEqual(null, versions.take_unseen(7, &snapshots));
+
+    try std.testing.expectEqual(30, versions.take_lost(7, 20).?);
+    try std.testing.expectEqual(null, versions.take_lost(7, 20));
+    try std.testing.expectEqual(30, versions.take_lost(8, 20).?);
+    try std.testing.expectEqual(null, versions.take_lost(8, 20));
+    try std.testing.expectEqual(19, versions.find(7, 40).?.at);
+    try std.testing.expectEqual(null, versions.find(8, 40));
+    try std.testing.expectEqual(1, versions.count);
 }

@@ -3,7 +3,9 @@
 //!
 //! The first change of a page makes a copy that only this transaction sees, so nobody else ever
 //! meets a page that is half changed, and `rollback` frees the copies and is done. `commit` puts
-//! the copies into the log and syncs once; only then do they become versions that others see.
+//! the copies into the log, where they become versions that the next transaction builds on, gives
+//! the turn away and waits for the disk; only then do readers see them. So one sync does for all
+//! who commit while the one before is under way.
 //!
 //! More changed pages than `Options.transaction_pages_max` wait in the log: `spill` puts them there
 //! before the commit, in frames that count for nothing unless a commit names them. A page that is
@@ -66,7 +68,16 @@ pub const Edit = struct {
     bytes: []u8,
 };
 
-const State = enum { open, failed, done };
+const State = enum {
+    open,
+    /// It has the turn still, but can only be rolled back.
+    failed,
+    /// `commit_start` has given the turn away.
+    started,
+    /// Its commit has not got to the disk.
+    lost,
+    done,
+};
 
 pub const Transaction = struct {
     store: *Store,
@@ -79,6 +90,8 @@ pub const Transaction = struct {
     /// The first frame with an image of this transaction, or 0.
     first_lsn: Lsn,
     points: savepoint.Points,
+    /// Its commit, or the one it builds on if it has changed nothing, once it is `started`.
+    lsn: Lsn,
     state: State,
 
     /// For `Store.begin_write`.
@@ -96,6 +109,7 @@ pub const Transaction = struct {
             .resident = 0,
             .first_lsn = 0,
             .points = .empty,
+            .lsn = 0,
             .state = .open,
         };
         assert(self.meta.page_count >= meta_page.page_count_min);
@@ -432,30 +446,81 @@ pub const Transaction = struct {
         return stream.read(self, io, source);
     }
 
+    /// Returns once the commit that this transaction builds on is durable. Whoever tells somebody
+    /// what the transaction has read, before it is committed, has to wait for that. After an error
+    /// it has read what never came to be, and only `rollback` is left.
+    pub fn await_base(self: *Transaction, io: Io) Error!void {
+        assert(self.state == .open or self.state == .failed);
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        errdefer self.state = .failed;
+        assert(self.store.writing);
+        return self.store.await_base(io, self.base);
+    }
+
     /// Makes the changes durable and visible, all or none, and ends the transaction. Nothing may be
     /// held. On error nobody sees them and the transaction still has to be rolled back. After any
     /// error but `NoSpaceLeft` and `OutOfMemory` a crash before the next `begin_write` that
     /// succeeds may still bring them back, because the disk did not say what it has. With
     /// `Options.is_commit_synced` off they are durable only after `Store.sync`.
     pub fn commit(self: *Transaction, io: Io) Error!void {
+        try self.commit_start(io);
+        return self.commit_finish(io);
+    }
+
+    /// The first half of `commit`, which gives the turn to whoever waits for it: the next
+    /// transaction builds on this one, but readers do not see it yet. `commit_finish` has to follow
+    /// soon, since after a failure `begin_write` waits for it. On error only `rollback` is left.
+    pub fn commit_start(self: *Transaction, io: Io) Error!void {
         if (self.state != .open) return error.Failed;
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
 
         errdefer self.state = .failed;
         try self.write_meta(io);
-        if (self.pages.count() == 0) return self.finish(io);
         const store = self.store;
-        if (store.disk != null) try self.log_pages(io, .all);
-        try self.reserve(io); // From the commit frame on nothing may fail for lack of memory.
-        const lsn = if (store.disk) |*disk|
+        const has_changes = self.pages.count() > 0;
+        if (has_changes) {
+            if (store.disk != null) try self.log_pages(io, .all);
+            try self.reserve(io); // From the commit frame on nothing may fail for lack of memory.
+        }
+        self.lsn = if (!has_changes)
+            self.base
+        else if (store.disk) |*disk|
             try disk.append_commit(io, store.gpa, self.first_lsn)
         else
             store.committed + 1;
-        self.publish(io, lsn);
-        store.stats.commits += 1;
-        if (store.disk != null) write_back.after_commit(store, io);
-        self.finish(io);
+        self.publish(io);
+        if (has_changes and store.disk != null) write_back.after_commit(store, io);
+        self.points.deinit(store.gpa);
+        self.state = .started;
+        store.end_turn(io);
+    }
+
+    /// The second half: waits until the changes are durable, and with them all that was committed
+    /// before, and lets everybody see them. Others may write meanwhile. After an error they are
+    /// lost, as is every commit that was built on them, and `rollback` is left to do.
+    pub fn commit_finish(self: *Transaction, io: Io) Error!void {
+        assert(self.state == .started);
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        errdefer self.state = .lost;
+        const store = self.store;
+        assert(self.lsn >= self.base);
+        assert(self.resident == 0);
+        try store.finish_commit(io, self.lsn);
+        var ids = self.pages.keyIterator();
+        while (ids.next()) |id| {
+            const shard = store.shard_of(id.*);
+            shard.lock(io);
+            defer shard.unlock(io);
+
+            write_back.drop_unseen(store, io, shard, id.*);
+        }
+        self.pages.deinit(store.gpa);
+        self.state = .done;
     }
 
     /// Room for the changed pages, in the shards they belong to.
@@ -475,27 +540,23 @@ pub const Transaction = struct {
         }
     }
 
-    /// Everybody who begins to read from now on sees the changes.
-    fn publish(self: *Transaction, io: Io, lsn: Lsn) void {
+    /// The changes, if there are any, are what the next transaction builds on, and what readers may
+    /// see from now on or once `finish_commit` is through.
+    fn publish(self: *Transaction, io: Io) void {
         const store = self.store;
-        assert(lsn > store.committed);
+        assert(self.lsn >= store.committed);
         var it = self.pages.iterator();
-        while (it.next()) |entry| self.publish_page(io, lsn, entry.key_ptr.*, entry.value_ptr);
+        while (it.next()) |entry| {
+            assert(self.lsn > store.committed);
+            self.publish_page(io, self.lsn, entry.key_ptr.*, entry.value_ptr);
+        }
         assert(self.resident == 0);
-        {
-            store.mutex.lockUncancelable(io);
-            defer store.mutex.unlock(io);
+        if (self.lsn > store.committed) store.stats.commits += 1;
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
 
-            store.committed = lsn; // Until here nobody has looked for the new versions.
-        }
-        var ids = self.pages.keyIterator();
-        while (ids.next()) |id| {
-            const shard = store.shard_of(id.*);
-            shard.lock(io);
-            defer shard.unlock(io);
-
-            write_back.drop_unseen(store, io, shard, id.*);
-        }
+        store.committed = self.lsn; // Until here nobody has looked for the new versions.
+        store.finishing += 1;
     }
 
     fn publish_page(self: *Transaction, io: Io, lsn: Lsn, id: u32, page: *Page) void {
@@ -533,22 +594,19 @@ pub const Transaction = struct {
     /// in the log already counts for nothing.
     pub fn rollback(self: *Transaction, io: Io) void {
         assert(self.state != .done);
+        assert(self.state != .started);
+        const store = self.store;
         var it = self.pages.valueIterator();
         while (it.next()) |page| {
             if (page.bytes.len > 0) self.drop_bytes(page);
         }
         assert(self.resident == 0);
-        self.finish(io);
-    }
-
-    fn finish(self: *Transaction, io: Io) void {
-        assert(self.resident == 0);
-        const store = self.store;
-        assert(store.writing);
-        self.points.deinit(store.gpa);
         self.pages.deinit(store.gpa);
+        if (self.state != .lost) { // That one has no turn any more.
+            self.points.deinit(store.gpa);
+            store.end_turn(io);
+        }
         self.state = .done;
-        store.end_turn(io);
     }
 
     /// Remembers the state as it is now and returns the number of the savepoint, one more than the

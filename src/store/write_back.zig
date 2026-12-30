@@ -4,7 +4,9 @@
 //! How far: up to the last commit, or to the commit of the oldest reader if that is older. Every
 //! reader is at that commit or later, so none looks for an older version of a page than the one
 //! that is written, and none reads a page in the page file while it changes: whoever needs that
-//! page finds the version in the log until the write is done and synced.
+//! page finds the version in the log until the write is done and synced. Commits that are not
+//! durable yet are made so before, for while the page file changes it is a mixture, which only the
+//! log can make whole again.
 //!
 //! Only the one who has the turn to write calls these functions, except `drop_unseen`, which wants
 //! the lock of the page's shard held.
@@ -24,6 +26,7 @@ const Error = errors.Error;
 const Item = struct { id: u32, lsn: Lsn, at: Lsn };
 
 /// Forgets the versions of page `id` that no reader sees or will see, under the lock of its shard.
+/// While `write_pages` copies some, it counts as a reader of them.
 pub fn drop_unseen(store: *Store, io: Io, shard: *Shard, id: u32) void {
     assert(shard == store.shard_of(id));
     const versions = &shard.versions;
@@ -34,7 +37,7 @@ pub fn drop_unseen(store: *Store, io: Io, shard: *Shard, id: u32) void {
         shard.frames.drop(store.gpa, .{ .id = id, .lsn = lsn });
     }
     const oldest = versions.oldest(id) orelse return;
-    assert(oldest.lsn <= store.committed); // No snapshot from now on is before it.
+    assert(oldest.lsn >= 1);
     if (store.snapshots.any_in(0, oldest.lsn)) return; // Somebody sees the page file's version.
     shard.frames.drop(store.gpa, .{ .id = id, .lsn = 0 });
 }
@@ -73,11 +76,25 @@ pub fn advance(store: *Store, io: Io) Error!void {
     assert(store.writing);
     assert(!disk.failed);
     if (disk.log == null) return;
+    if (reach(store, io) < disk.needed_from) return; // The page file has all of it.
+    // From here until the next commit there is nothing to sync, so nobody's sync can fail either.
+    try sync_commits(store, io);
     const upto = reach(store, io);
-    if (upto < disk.needed_from) return; // The page file has all of it.
     try write_pages(store, io, upto);
     try disk.advance(io, store.gpa, upto + frame.commit_point_size);
     store.stats.write_backs += 1;
+}
+
+/// Every commit is durable, and everybody may see them.
+fn sync_commits(store: *Store, io: Io) Error!void {
+    const disk = &store.disk.?;
+    assert(!disk.failed);
+    try disk.sync_log(io);
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+
+    store.snapshots.advance(store.committed);
+    assert(store.snapshots.next == store.committed);
 }
 
 /// The way out after a failed sync of the log. If commits do not wait for their sync there is none
@@ -96,7 +113,11 @@ pub fn finish(store: *Store, io: Io) Error!void {
     const disk = &store.disk.?;
     assert(!store.handed);
     if (disk.log == null) return;
-    if (disk.failed and !store.options.is_commit_synced) return error.Failed;
+    if (!disk.has_failed()) {
+        try sync_commits(store, io);
+    } else if (store.options.is_commit_synced) {
+        drop_lost(store, io);
+    } else return error.Failed;
     if (reach(store, io) < store.committed) return error.Failed;
     try write_pages(store, io, store.committed);
     assert(store.versions_count(io) == 0);
@@ -106,15 +127,36 @@ pub fn finish(store: *Store, io: Io) Error!void {
     assert(!disk.failed);
 }
 
-/// Puts the state of commit `upto` into the page file, durable, and lets readers use it.
+/// Takes back the commits whose sync has failed. Everybody who made one knows, and nobody else has
+/// seen it but a transaction that failed as well.
+fn drop_lost(store: *Store, io: Io) void {
+    const kept = store.forget_lost(io);
+    assert(store.committed == kept);
+    for (store.shards) |*shard| {
+        shard.lock(io);
+        defer shard.unlock(io);
+
+        var it = shard.versions.newest.keyIterator(); // An entry that goes moves no other.
+        while (it.next()) |key| {
+            const id = key.*;
+            assert(id >= 1);
+            while (shard.versions.take_lost(id, kept)) |lsn| {
+                shard.frames.drop(store.gpa, .{ .id = id, .lsn = lsn });
+            }
+        }
+    }
+}
+
+/// Puts the state of commit `upto`, which is durable, into the page file, durable as well, and lets
+/// readers use it.
 pub fn write_pages(store: *Store, io: Io, upto: Lsn) Error!void {
     const disk = &store.disk.?;
     assert(upto <= store.committed);
-    // While the page file changes it is a mixture, which only the log can make whole again.
-    if (!store.options.is_commit_synced) try disk.sync_log(io);
     var items: std.ArrayList(Item) = .empty;
     defer items.deinit(store.gpa);
 
+    try begin_copying(store, io, upto);
+    defer end_copying(store, io, upto);
     try collect(store, io, upto, &items);
     std.mem.sort(Item, items.items, {}, item_less); // The file is written from front to back.
     const count = items.items.len;
@@ -124,6 +166,25 @@ pub fn write_pages(store: *Store, io: Io, upto: Lsn) Error!void {
     assert(reach(store, io) >= upto); // Nobody begins to read in the past.
     for (items.items) |item| settle(store, io, item);
     store.stats.pages_written_back += count;
+}
+
+/// The versions of commit `upto` stay, though its last reader may go meanwhile.
+fn begin_copying(store: *Store, io: Io, upto: Lsn) Error!void {
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+
+    assert(store.snapshots.next == store.committed);
+    assert(upto <= store.snapshots.next);
+    try store.snapshots.begin(store.gpa, upto);
+    assert(store.snapshots.oldest().? == upto);
+}
+
+fn end_copying(store: *Store, io: Io, upto: Lsn) void {
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+
+    assert(store.snapshots.oldest().? == upto);
+    store.snapshots.end(upto);
 }
 
 fn item_less(_: void, a: Item, b: Item) bool {
@@ -180,9 +241,7 @@ fn settle(store: *Store, io: Io, item: Item) void {
 
     drop_unseen(store, io, shard, item.id);
     const oldest = shard.versions.oldest(item.id).?;
-    assert(oldest.lsn >= item.lsn);
-    // The reader at `upto` may be gone, and with it the version; then nobody asks for it.
-    if (oldest.lsn != item.lsn) return;
+    assert(oldest.lsn == item.lsn); // See `begin_copying`.
     assert(oldest.at == item.at);
     shard.versions.take_oldest(item.id);
     const now: Key = .{ .id = item.id, .lsn = 0 };
