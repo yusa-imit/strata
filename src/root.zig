@@ -17,10 +17,8 @@ pub const page = @import("page.zig");
 pub const cache = @import("cache.zig");
 pub const wal = @import("wal.zig");
 pub const btree = @import("btree.zig");
-pub const lsm = @import("lsm.zig");
 pub const kv = @import("kv.zig");
 pub const store = @import("store.zig");
-pub const snapshot = @import("snapshot.zig");
 pub const testing = @import("testing.zig");
 
 test {

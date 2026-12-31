@@ -17,11 +17,10 @@ strata는 silica의 스토리지 엔진에서 범용 부분을 **추출**해 독
 
 1. **내구성 프리미티브**: 세그먼트 WAL, 그룹 커밋, fsync 정책, 크래시 복구 — 크래시 주입 테스트로 검증
 2. **페이지 계층**: 페이지 포맷(체크섬, 타입, 버전), 페이지 매니저, 프리리스트, 버퍼 풀(CLOCK/LRU, pin/unpin)
-3. **인덱스 구조**: 페이지 기반 B+Tree(가변 키, 오버플로 페이지, 범위 커서), LSM(memtable + SSTable + 컴팩션)
-4. **KV 엔진**: `Db.open/get/put/delete/scan`, WriteBatch, 스냅샷 읽기, TTL(선택) — RocksDB/LMDB 포지션
-5. **스냅샷 포맷**: 스트리밍 스냅샷 writer/reader (zoltraak RDB 대체)
-6. **플랫폼 파일 I/O 추상화**: fsync/fdatasync/F_FULLFSYNC, preallocate, 파일 락, 플랫폼별 차이 격리
-7. **제로 의존성**: Zig std만 사용. 압축(LZ4/zstd)은 선택 기능(Phase 5)
+3. **인덱스 구조**: 페이지 기반 B+Tree(가변 키, 오버플로 페이지, 범위 커서)
+4. **KV 엔진**: `Db.open/get/put/delete/scan`, WriteBatch, TTL(선택) — RocksDB/LMDB 포지션
+5. **플랫폼 파일 I/O 추상화**: fsync/fdatasync/F_FULLFSYNC, preallocate, 파일 락, 플랫폼별 차이 격리
+6. **제로 의존성**: Zig std만 사용. 압축(LZ4/zstd)은 선택 기능(Phase 5)
 
 ## 3. 비목표 (Non-Goals)
 
@@ -29,25 +28,24 @@ strata는 silica의 스토리지 엔진에서 범용 부분을 **추출**해 독
 - 분산 복제 — synod 몫 (strata는 로컬 내구성만)
 - 네트워크 — 없음
 - `O_DIRECT`, mmap, xxhash64 — 쓰는 곳이 없다. 페이지는 버퍼 풀이 담고, 체크섬은 CRC32C다 (2026-12-31)
+- LSM 트리 — 둘째 엔진은 엔진 하나만큼의 일이고, silica도 zoltraak도 필요로 하지 않는다 (2026-12-31)
+- 스냅샷 포맷과 KV의 `Snapshot` 읽기 — `store`의 `copy_to`와 `write_to`가 이미 한 커밋을 파일이나 스트림에 쓰고, KV의 백업은 `scan`으로 충분하다 (2026-12-31)
 
 ## 4. 아키텍처
 
 ```
 ┌──────────────────────────────────────────────────┐
-│ kv: Db · WriteBatch · Iterator · Snapshot         │
+│ kv: Db · WriteBatch · Iterator                    │
 │ store: Store · Transaction · Snapshot (pages)     │
-├────────────────────────┬─────────────────────────┤
-│ btree: BPlusTree       │ lsm: MemTable · SSTable  │
-│   Cursor · Overflow    │   Compaction · Bloom     │
-├────────────────────────┴─────────────────────────┤
+├──────────────────────────────────────────────────┤
+│ btree: BPlusTree · Cursor · Overflow              │
+├──────────────────────────────────────────────────┤
 │ cache: BufferPool (CLOCK) · PageGuard             │
 ├──────────────────────────────────────────────────┤
 │ wal: Segment · Writer(group commit) · Reader ·    │
 │      Checkpoint · Recovery                        │
 ├──────────────────────────────────────────────────┤
 │ page: Header · PageManager · Freelist             │
-├──────────────────────────────────────────────────┤
-│ snapshot: Writer · Reader (streaming, versioned)  │
 ├──────────────────────────────────────────────────┤
 │ file: File(fsync policy) · Lock · Prealloc        │
 ├──────────────────────────────────────────────────┤
@@ -238,45 +236,7 @@ pub fn parseLeaf(bytes: []const u8) ParseError!Leaf; // page size = bytes.len (A
 ```
 
 ### 4.7 `lsm`
-- `MemTable` (skiplist), `SSTable` (블록 + 인덱스 + 블룸 + 푸터), 레벨/티어 컴팩션, 매니페스트
-- 읽기 경로: memtable → immutable → L0..Ln, 블룸 필터 스킵
-- `io` 캐시 없음. `MemTable`과 `Bloom`은 **순수 인메모리라 `io`를 아예 받지 않고**, 파일/매핑을
-  직접 만지는 `SsTable`·`Manifest`·`Compaction`만 호출마다 `io`를 받는다. 컴팩션이 병렬 머지를
-  원하면 `io.concurrent`를 쓰고 `error.ConcurrencyUnavailable`을 처리한다 (`io.async`는 인라인 실행 가능).
-
-```zig
-pub const MemTable = struct {                                     // io 없음 — 순수 인메모리
-    pub fn init(target: *MemTable, gpa: Allocator, options: MemOptions) !void;
-    pub fn put(self: *MemTable, key: []const u8, value: []const u8) PutError!void;
-    pub fn get(self: *const MemTable, key: []const u8) ?[]const u8;
-    pub fn frozen(self: *const MemTable) bool;                    // bytes_max 도달
-};
-
-pub const SsTable = struct {
-    pub fn open(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, options: SstOptions) OpenError!SsTable;
-    pub fn get(self: *SsTable, io: Io, key: []const u8) GetError!?[]const u8;
-    pub fn iterate(self: *SsTable, io: Io, range: Range) IterError!Iterator;
-    pub fn close(self: *SsTable, io: Io, gpa: Allocator) void;
-
-    pub const Builder = struct {
-        pub fn create(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, options: SstOptions) !Builder;
-        pub fn add(self: *Builder, io: Io, key: []const u8, value: []const u8) AddError!void;  // 블록이 차면 flush
-        pub fn finish(self: *Builder, io: Io) FinishError!Footer;                              // 푸터 + crc + sync
-    };
-};
-
-pub const Bloom = struct { ... };                                 // io 없음 — 순수 비트셋
-
-pub const Manifest = struct {
-    pub fn open(io: Io, gpa: Allocator, dir: Io.Dir, options: ManifestOptions) OpenError!Manifest;
-    pub fn append(self: *Manifest, io: Io, edit: Edit) AppendError!void;   // 기록 후 sync
-    pub fn close(self: *Manifest, io: Io, gpa: Allocator) void;
-};
-
-pub const Compaction = struct {
-    pub fn run(io: Io, gpa: Allocator, manifest: *Manifest, job: Job) RunError!Result;
-};
-```
+- 만들지 않는다. [비목표](#3-비목표-non-goals)를 본다.
 
 ### 4.8 `kv`
 
@@ -291,7 +251,7 @@ pub const Compaction = struct {
 ```zig
 // 기본값 없음 — 모든 필드를 호출부에서 적는다 (ADR-0005 §5, Tiger Style 1.15).
 pub const Options = struct {
-    engine: enum { btree },        // lsm은 후속 계획
+    engine: enum { btree },
     sync_policy: file.SyncPolicy,
     page_size: u32,                // 2의 거듭제곱, 512..65536
     page_count_max: u32,           // PageManager 성장 한도, >= 2
@@ -315,11 +275,10 @@ pub const Db = struct {
     pub fn delete(self: *Db, key: []const u8) DeleteError!bool;
     pub fn batch(self: *Db) WriteBatch;
     pub fn scan(self: *Db, range: Range) ScanError!Iterator;
-    pub fn snapshot(self: *Db) Snapshot;
     pub fn flush(self: *Db) FlushError!void;
     pub fn checkpoint(self: *Db) CheckpointError!Lsn;
 };
-// WriteBatch · Iterator · Snapshot 은 `*Db`를 들고 있으므로 자체 `io`도, `io` 인자도 없다.
+// WriteBatch · Iterator 는 `*Db`를 들고 있으므로 자체 `io`도, `io` 인자도 없다.
 ```
 
 ```zig
@@ -330,43 +289,10 @@ try db.put("k", "v");                            // io 인자 없음 — db.io �
 const v = try db.get("k");                       // ?[]const u8 (다음 쓰기까지 빌려줌)
 var b = db.batch(); try b.put("a", "1"); try b.delete("c"); try b.commit();
 var it = try db.scan(.{ .start = "a", .end = "z" }); while (try it.next()) |kv| { ... }
-const snap = db.snapshot(); defer snap.release();
 ```
 
 ### 4.9 `snapshot`
-- 스트리밍 포맷: 헤더(버전, 엔진, 페이지 크기) + 청크(타입, len, crc) + 트레일러(총 crc, 엔트리 수)
-- `anytype` 대신 **`*Io.Writer` / `*Io.Reader`** 를 받는다: 0.16의 이 두 타입이 이미 vtable
-  인터페이스라 컴파일타임 제네릭이 필요 없고(왕국 설계 규칙: 런타임 다형성은 vtable), 싱크(파일·
-  소켓·메모리)마다 코드가 복제되지 않으며, 에러 집합이 추론이 아니라 명시가 되고,
-  `Io.Writer.fixed`/`Io.Reader.fixed` 위에서 파일 없이 단위 테스트할 수 있다.
-- `io: Io`는 **스트림을 만드는 호출자 쪽에서** 소비된다 (`f.writer(io, &buf)` → `&fw.interface`).
-  따라서 `snapshot.Writer`/`Reader` 자체는 `io`를 받지 않는다. 파일을 직접 여는 `restore`만 받는다.
-- 신뢰할 수 없는 입력(zoltraak 복제, synod InstallSnapshot)을 읽으므로 **한계가 시그니처에 있다**:
-  `chunk_len_max`/`chunk_count_max` 없이는 Reader를 만들 수 없다.
-
-```zig
-pub const Header = struct { magic: [4]u8, version: u16, engine: u8, page_size: u32 };
-pub const Trailer = struct { crc: u32, chunk_count: u64 };
-pub const Options = struct { chunk_len_max: u32 = 1 << 20, chunk_count_max: u64 = 1 << 32 };
-
-pub const Writer = struct {
-    out: *Io.Writer,                                   // Io가 아니라 스트림 — 파일·소켓·버퍼 무엇이든
-    pub fn begin(out: *Io.Writer, header: Header) Io.Writer.Error!Writer;
-    pub fn chunk(self: *Writer, kind: Chunk.Kind, payload: []const u8) Io.Writer.Error!void;
-    pub fn finish(self: *Writer) Io.Writer.Error!Trailer;   // 트레일러 기록 (flush는 호출자 몫)
-};
-
-pub const Reader = struct {
-    in: *Io.Reader,
-    pub fn begin(in: *Io.Reader, options: Options) ReadError!Reader;   // 매직/버전 검증
-    pub fn next(self: *Reader) ReadError!?Chunk;       // 페이로드는 다음 next까지 유효
-    pub fn finish(self: *Reader) ReadError!Trailer;    // 총 crc/개수 검증, 불일치는 error.Corrupted
-};
-
-// Db 통합: 소스 쪽 io는 Db가 이미 갖고 있다.
-pub fn writeSnapshot(db: *Db, out: *Io.Writer, options: Options) WriteError!Trailer;         // on Db
-pub fn restore(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, in: *Io.Reader, options: Options) RestoreError!void;
-```
+- 만들지 않는다. [비목표](#3-비목표-non-goals)를 본다.
 
 ### 4.10 `store`
 
@@ -417,7 +343,6 @@ pub const Transaction = struct {
 | WAL append (그룹 커밋, fdatasync, NVMe) | 200k ops/s |
 | B+Tree point get (버퍼 풀 히트) | 5M ops/s (단일 스레드) |
 | B+Tree 순차 insert | 1M ops/s |
-| LSM 랜덤 write | 500k ops/s |
 | 복구 시간 | 1GB WAL < 5s |
 | 버퍼 풀 오버헤드 | 페이지당 < 64B 메타데이터 |
 
@@ -449,13 +374,10 @@ pub const Transaction = struct {
 - 4E B+Tree fuzz 캠페인
 
 ### Phase 5 — LSM engine
-- 5A `lsm/memtable.zig` (skiplist), `lsm/sstable.zig`
-- 5B `lsm/compaction.zig`, `lsm/manifest.zig`
-- 5C `kv/db.zig` LSM 백엔드 선택
-- 5D 블록 압축 (LZ4, 선택)
+- 하지 않는다 (§3)
 
 ### Phase 6 — Snapshot & Integration
-- 6A `snapshot/{writer,reader}.zig`
+- 6A `snapshot/{writer,reader}.zig` — 하지 않는다 (§3)
 - 6B synod `LogStore` 어댑터 (WAL 기반)
 - 6C zoltraak AOF를 strata WAL로 이식 (PoC)
 - 6D silica 스토리지 엔진의 page/cache/wal을 strata로 교체 (PoC)
@@ -482,4 +404,3 @@ pub const Transaction = struct {
 |---|---|
 | silica에서 추출 시 API 불일치 | Phase 6D를 PoC 브랜치로, silica는 어댑터 층 유지 |
 | macOS fsync 시맨틱 (F_FULLFSYNC 필요) | `SyncPolicy.full_fsync` 명시 + 문서화 |
-| LSM 컴팩션 복잡도 | Phase 5는 btree KV가 안정된 뒤 착수 |
