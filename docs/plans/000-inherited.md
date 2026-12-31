@@ -16,7 +16,7 @@
 
 - [x] 1A `codec/{varint,fixed,crc32c,xxhash}.zig`
 - [x] 1B `file/file.zig` — sync/preallocate/lock
-- [ ] 1C `file/mmap.zig`
+- 1C `file/mmap.zig`: dropped on 2026-12-31, nothing maps a file
 - [x] 1D `testing/crash.zig` — torn-write generator
 
 ## Phase 2 — Page & Cache

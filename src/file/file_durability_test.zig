@@ -187,7 +187,6 @@ test "sync: .none never touches the handle, even an invalid one" {
     const never_opened: File = .{
         .handle = .{ .handle = -1, .flags = .{ .nonblocking = false } },
         .sync_policy = .none,
-        .direct = false,
     };
     try never_opened.sync(io);
     try never_opened.sync(io);

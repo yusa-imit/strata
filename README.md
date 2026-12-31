@@ -2,7 +2,7 @@
 
 > Layers beneath the data — WAL, pages, and a key-value engine for Zig
 
-strata는 플랫폼 파일 I/O 추상화(fsync 정책, mmap, 락), 체크섬이 붙은 페이지 계층과 CLOCK 버퍼 풀, 세그먼트 WAL과 그룹 커밋·체크포인트·크래시 복구, 페이지 기반 B+Tree와 LSM 트리, 그리고 그 위의 임베디드 KV 엔진(RocksDB/LMDB 포지션)과 스트리밍 스냅샷 포맷을 제공한다. silica 스토리지 엔진의 범용 부분을 추출한 것이며, zoltraak의 AOF/RDB, zr의 캐시 스토어, synod의 LogStore가 이 위로 이식된다.
+strata는 플랫폼 파일 I/O 추상화(fsync 정책, 락), 체크섬이 붙은 페이지 계층과 CLOCK 버퍼 풀, 세그먼트 WAL과 그룹 커밋·체크포인트·크래시 복구, 페이지 기반 B+Tree와 LSM 트리, 그리고 그 위의 임베디드 KV 엔진(RocksDB/LMDB 포지션)과 스트리밍 스냅샷 포맷을 제공한다. silica 스토리지 엔진의 범용 부분을 추출한 것이며, zoltraak의 AOF/RDB, zr의 캐시 스토어, synod의 LogStore가 이 위로 이식된다.
 
 [![CI](https://github.com/yusa-imit/strata/workflows/CI/badge.svg)](https://github.com/yusa-imit/strata/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -12,7 +12,7 @@ strata는 플랫폼 파일 I/O 추상화(fsync 정책, mmap, 락), 체크섬이 
 
 ## Status
 
-`codec`, `file` (without mmap), `page`, `cache`, `wal`, `btree`, `store`, `kv` and the `testing` crash
+`codec`, `file`, `page`, `cache`, `wal`, `btree`, `store`, `kv` and the `testing` crash
 harness are real, tested code. `lsm` and `snapshot` are still stubs (a doc comment and an `Error`
 set). silica keeps its databases in a `store`, and zoltraak and synod their logs in a `wal`. 안정
 릴리즈 전까지 API는 변경될 수 있다.
@@ -21,8 +21,8 @@ set). silica keeps its databases in a `store`, and zoltraak and synod their logs
 
 | Module | Purpose | Status |
 |---|---|---|
-| `strata.codec` | varint (LEB128/zigzag), fixed-width LE, CRC32C (hw-accelerated), xxhash64. | Landed |
-| `strata.file` | Platform file I/O: sync policies (fdatasync/fsync/F_FULLFSYNC), O_DIRECT, preallocate, locks, mmap. | Landed (mmap planned) |
+| `strata.codec` | varint (LEB128/zigzag), fixed-width LE, CRC32C (hw-accelerated). | Landed |
+| `strata.file` | Platform file I/O: sync policies (fdatasync/fsync/F_FULLFSYNC), preallocate, locks. | Landed |
 | `strata.page` | Page header/format, page manager, freelist, file header. | Landed |
 | `strata.cache` | Buffer pool (CLOCK), pin/unpin guards, dirty tracking, stats. | Landed |
 | `strata.wal` | Segmented write-ahead log: frames, group-commit writer, reader, checkpoint, recovery. | Landed |

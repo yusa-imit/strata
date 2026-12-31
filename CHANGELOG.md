@@ -42,6 +42,11 @@ All notable changes to this project are documented in this file. The format foll
   kept already. A transaction with one savepoint around thousands of statements, each with its own,
   kept a copy of each page for each of them until the end.
 
+### Removed
+- `codec.xxhash`, `file.OpenOptions.direct` and `file.File.direct`. Nothing used them: `direct = true` was
+  always an error, and `std.hash.XxHash64` is there for whoever wants that hash. The errors
+  `UnsupportedDirectIo` and `PageSizeUnaligned` of `File.open` are gone with them.
+
 ### Fixed
 - A `store.Transaction` failed with `InputOutput` when its log had about as many segments as a
   process may have open files, which is 1024 on most systems and 256 on macOS. The store kept a

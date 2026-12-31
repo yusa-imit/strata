@@ -92,7 +92,7 @@ pub fn open_crafted(pm: *PageManager, dir: Io.Dir, name: []const u8, size: u32, 
 pub fn raw_open(dir: Io.Dir, name: []const u8) !File {
     assert(name.len > 0);
     const f = try File.open(testing.io, dir, name, .{});
-    assert(!f.direct);
+    assert(f.sync_policy == .fdatasync); // The default
     return f;
 }
 

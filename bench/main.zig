@@ -1,14 +1,14 @@
 //! strata benchmark harness. Run: `zig build bench -- [filter]` (the step builds ReleaseFast).
 //!
 //! Baseline: the codec layer — CRC32C (software, and hardware when the target CPU has the
-//! instruction), xxhash64, and varint encode/decode — the CLOCK buffer pool (`pool.zig`) and the
+//! instruction) and varint encode/decode — the CLOCK buffer pool (`pool.zig`) and the
 //! B+Tree (`btree.zig`).
 //! Each benchmark prints one line, `name  GB/s  ops/s  ns/op`, so results can be pasted into
-//! docs/plans/000-inherited.md. An "op" is one kernel call: one buffer pass for the hashes, one
+//! docs/plans/000-inherited.md. An "op" is one kernel call: one buffer pass for the checksum, one
 //! value for varint, one fetch + release of a 4 KiB page for the pool, one `get` or `insert`
 //! for the tree.
 //!
-//! Sketch: the hashes stream a 1 MiB buffer (fits L2, so this measures the kernel, not DRAM)
+//! Sketch: the checksum streams a 1 MiB buffer (fits L2, so this measures the kernel, not DRAM)
 //! 256 times; varint walks 64 Ki values 256 times. `pool_hit` re-fetches 256 resident pages;
 //! `pool_miss_evict` walks 1024 pages through a 256-frame pool so each fetch reads the page
 //! from a scratch file (in the OS page cache) and evicts a clean frame (see `pool.zig`).
@@ -109,7 +109,6 @@ const Fixture = struct {
 
 const benches_always = [_]Bench{
     .{ .name = "crc32c_software", .run = Crc32cKernelType(.software).run },
-    .{ .name = "xxhash64", .run = xxhash64_run },
     .{ .name = "varint_encode", .run = varint_encode_run },
     .{ .name = "varint_decode", .run = varint_decode_run },
     .{ .name = "pool_hit", .run = pool_hit_run },
@@ -344,23 +343,6 @@ fn Crc32cKernelType(comptime path: codec.crc32c.Path) type {
     };
 }
 
-/// xxhash64 (seed 0) over the whole buffer, once per pass; same hoisting guard as CRC32C.
-fn xxhash64_run(fixture: *Fixture) RunError!Result {
-    assert(fixture.pass_count >= 1);
-    assert(fixture.bytes.len >= 1);
-    var sink: u64 = 0;
-    for (0..fixture.pass_count) |pass| {
-        fixture.bytes[0] = @truncate(pass);
-        sink +%= codec.xxhash.hash(fixture.bytes, 0);
-    }
-    std.mem.doNotOptimizeAway(sink);
-    return .{
-        .operation_count = fixture.pass_count,
-        .byte_count = @as(u64, fixture.pass_count) * fixture.bytes.len,
-        .sink = sink,
-    };
-}
-
 /// Encodes every value into `scratch`, once per pass. `values[0]` changes every pass so the
 /// optimizer cannot hoist the encoding out of the loop; it is restored before returning, also on
 /// error, so `values` always matches `encoded`.
@@ -555,21 +537,17 @@ test "hash kernels report the work and checksum what an independent hash compute
     defer fixture_deinit(&fixture, gpa);
 
     var crc_expected: u64 = 0;
-    var xxhash_expected: u64 = 0;
     for (0..fixture.pass_count) |pass| {
         fixture.bytes[0] = @truncate(pass);
         crc_expected +%= std.hash.crc.@"CRC-32/ISCSI".hash(fixture.bytes);
-        xxhash_expected +%= std.hash.XxHash64.hash(0, fixture.bytes);
     }
     const crc = try Crc32cKernelType(.software).run(&fixture);
-    const xxhash = try xxhash64_run(&fixture);
 
     try std.testing.expectEqual(crc_expected, crc.sink);
-    try std.testing.expectEqual(xxhash_expected, xxhash.sink);
     try std.testing.expectEqual(@as(u64, options_test.pass_count), crc.operation_count);
     try std.testing.expectEqual(
         @as(u64, options_test.pass_count) * options_test.buffer_size,
-        xxhash.byte_count,
+        crc.byte_count,
     );
     if (codec.crc32c.hardware_available) {
         const hardware = try Crc32cKernelType(.hardware).run(&fixture);
@@ -699,7 +677,7 @@ test "filter selects by substring and empty or absent filters select all" {
     try std.testing.expect(filter_matches("crc32c_software", ""));
     try std.testing.expect(filter_matches("crc32c_software", "crc"));
     try std.testing.expect(!filter_matches("crc32c_software", "varint"));
-    try std.testing.expect(!filter_matches("xxhash64", "xxhash64_longer"));
+    try std.testing.expect(!filter_matches("varint_encode", "varint_encode_longer"));
 }
 
 test "report line prints GB/s, ops/s and ns/op from integer math" {

@@ -33,19 +33,21 @@ fn open_case(dir: std.Io.Dir, index: usize) !File {
     return fixtures.create_rw(dir, name);
 }
 
+const contents_len_max = 4096;
+
 /// Fails unless the file holds exactly `expected`; reads through the inner `Io` only.
 fn expect_contents(f: File, expected: []const u8) !void {
-    assert(expected.len <= 4096);
-    assert(!f.direct);
+    assert(expected.len <= contents_len_max);
+    comptime assert(contents_len_max <= 64 * 1024); // On the stack
     try fixtures.expect_length(f, expected.len);
-    var buf: [4096]u8 = undefined;
+    var buf: [contents_len_max]u8 = undefined;
     try f.readAtAll(testing.io, buf[0..expected.len], 0);
     try testing.expectEqualSlices(u8, expected, buf[0..expected.len]);
 }
 
 fn seed_file(f: File, data: []const u8) !void {
     assert(data.len > 0);
-    assert(!f.direct);
+    assert(data.len <= contents_len_max);
     try f.writeAtAll(testing.io, data, 0); // inner Io: never faulted
 }
 

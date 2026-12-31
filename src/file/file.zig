@@ -1,15 +1,14 @@
 //! strata.file.file — positional file I/O over `std.Io`, with the sync policy carried as data.
 //!
-//! `File` is a copyable leaf value (`Io.File` handle + policy + flags). It never caches `io`
+//! `File` is a copyable leaf value (`Io.File` handle + policy). It never caches `io`
 //! (ADR-0001): every call takes the caller's `Io` right after the receiver; `open` has no
 //! receiver, so `io` comes first. Paths are never strings alone: `Io.Dir` plus `sub_path`.
 //!
 //! Contract (PRD 4.2, plan 002 items 5-6): `readAt` returns the short count (0 at or after EOF);
 //! `readAtAll` fills the whole buffer or fails with `error.UnexpectedEof`; `writeAtAll` loops
 //! until every byte is written; writing past EOF extends the file and the gap reads as zeros;
-//! `setLength` zero-fills growth. `options.direct` is rejected with `error.UnsupportedDirectIo`
-//! this cycle, before anything is created. `options.lock` is forwarded to the open call (so a
-//! requested lock is never silently dropped).
+//! `setLength` zero-fills growth. `options.lock` is forwarded to the open call (so a requested
+//! lock is never silently dropped).
 //!
 //! Durability: `sync` honors `sync_policy` (`none` touches nothing; `fdatasync`, `fsync` and
 //! `full_fsync` flush as far as the platform allows, see `platform.zig`). It flushes the file,
@@ -22,7 +21,7 @@
 //! against other writers.
 //! Ownership: the caller closes every `File` it opens; nothing is allocated.
 //!
-//! Status: core and durability landed; `direct`, `Mmap` and a cross-process lock file are later.
+//! Status: core and durability landed; a cross-process lock file is later.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -44,14 +43,11 @@ pub const OpenOptions = struct {
     mode: Mode = .read_write,
     create: bool = false,
     truncate: bool = false,
-    /// `O_DIRECT` / `F_NOCACHE`; unsupported this cycle (`error.UnsupportedDirectIo`).
-    direct: bool = false,
     lock: Io.File.Lock = .none,
     sync_policy: SyncPolicy = .fdatasync,
 };
 
-pub const OpenError = Io.File.OpenError || Io.File.SetLengthError ||
-    error{ UnsupportedDirectIo, PageSizeUnaligned };
+pub const OpenError = Io.File.OpenError || Io.File.SetLengthError;
 pub const ReadError = Io.File.ReadPositionalError || error{UnexpectedEof};
 pub const WriteError = Io.File.WritePositionalError || error{NoSpaceLeft};
 pub const SetLengthError = Io.File.SetLengthError;
@@ -64,15 +60,13 @@ pub const TryLockError = Io.File.LockError || error{WouldBlock};
 pub const File = struct {
     handle: Io.File,
     sync_policy: SyncPolicy,
-    direct: bool,
 
     /// Caller contract (asserted): `sub_path` is non-empty and a read-only open neither creates
-    /// nor truncates. A `direct` request is a user-visible error, not a contract violation.
+    /// nor truncates.
     /// A requested `lock` is blocking: `open` waits until the lock is available.
     pub fn open(io: Io, dir: Io.Dir, sub_path: []const u8, options: OpenOptions) OpenError!File {
         assert(sub_path.len > 0);
         assert(options.mode != .read_only or !(options.create or options.truncate));
-        if (options.direct) return error.UnsupportedDirectIo; // Before any filesystem effect.
 
         const handle: Io.File = if (options.create)
             try dir.createFile(io, sub_path, .{
@@ -94,16 +88,13 @@ pub const File = struct {
         const result: File = .{
             .handle = handle,
             .sync_policy = options.sync_policy,
-            .direct = false,
         };
-        assert(!result.direct);
         assert(result.sync_policy == options.sync_policy);
         return result;
     }
 
     /// Releases the handle; the value (and every copy of it) is invalid afterwards.
     pub fn close(self: File, io: Io) void {
-        assert(!self.direct); // `direct` is rejected at `open` this cycle.
         assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         self.handle.close(io);
     }
@@ -169,7 +160,6 @@ pub const File = struct {
 
     /// Current end-of-file offset in bytes.
     pub fn length(self: File, io: Io) LengthError!u64 {
-        assert(!self.direct);
         assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         const len = try self.handle.length(io);
         assert(len <= offset_max);
@@ -182,13 +172,11 @@ pub const File = struct {
     /// surface on a later write.
     pub fn setLength(self: File, io: Io, len: u64) SetLengthError!void {
         assert(len <= offset_max);
-        assert(!self.direct);
         try self.handle.setLength(io, len);
     }
 
     /// Flushes per `sync_policy`: `.none` returns without touching the handle.
     pub fn sync(self: File, io: Io) SyncError!void {
-        assert(!self.direct);
         assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         switch (self.sync_policy) {
             .none => return,
@@ -204,7 +192,6 @@ pub const File = struct {
     /// extension and ENOSPC may surface on a later write.
     pub fn preallocate(self: File, io: Io, len: u64) PreallocateError!void {
         assert(len <= offset_max);
-        assert(!self.direct);
         const before = try self.length(io);
         try platform.reserve(self.handle, before, len);
         // Re-read: `setLength` must not shrink if the file grew meanwhile.
@@ -218,20 +205,17 @@ pub const File = struct {
     /// `error.WouldBlock` when another open holds a conflicting one.
     pub fn tryLock(self: File, io: Io, lock_kind: Io.File.Lock) TryLockError!void {
         assert(lock_kind != .none);
-        assert(!self.direct);
         if (!try self.handle.tryLock(io, lock_kind)) return error.WouldBlock;
     }
 
     /// Blocking lock; the file must not already be locked through this handle.
     pub fn lock(self: File, io: Io, lock_kind: Io.File.Lock) Io.File.LockError!void {
         assert(lock_kind != .none);
-        assert(!self.direct);
         try self.handle.lock(io, lock_kind);
     }
 
     /// Releases the lock taken by `lock` or `tryLock` (or `options.lock` at open).
     pub fn unlock(self: File, io: Io) void {
-        assert(!self.direct);
         assert(@backingInt(self.sync_policy) <= @backingInt(SyncPolicy.full_fsync));
         self.handle.unlock(io);
     }
@@ -266,12 +250,11 @@ test "file: OpenOptions defaults match PRD 4.2" {
     try testing.expectEqual(Mode.read_write, options.mode);
     try testing.expect(!options.create);
     try testing.expect(!options.truncate);
-    try testing.expect(!options.direct);
     try testing.expectEqual(Io.File.Lock.none, options.lock);
     try testing.expectEqual(SyncPolicy.fdatasync, options.sync_policy);
 }
 
-test "file: open stores sync_policy and clears direct" {
+test "file: open stores sync_policy" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -283,7 +266,6 @@ test "file: open stores sync_policy and clears direct" {
         const f = try File.open(io, tmp.dir, name, .{ .create = true, .sync_policy = policy });
         defer f.close(io);
         try testing.expectEqual(policy, f.sync_policy);
-        try testing.expect(!f.direct);
     }
 }
 
@@ -655,29 +637,6 @@ test "file: a name longer than the platform limit is NameTooLong" {
 
     const result = File.open(testing.io, tmp.dir, &long_name, .{ .create = true });
     try testing.expectError(error.NameTooLong, result);
-}
-
-test "file: direct is UnsupportedDirectIo and creates nothing" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = testing.io;
-
-    try testing.expectError(
-        error.UnsupportedDirectIo,
-        File.open(io, tmp.dir, "d.bin", .{ .create = true, .direct = true }),
-    );
-    try testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "d.bin", .{}));
-
-    const existing = try create_rw(tmp.dir, "e.bin");
-    try existing.writeAtAll(io, "intact", 0);
-    existing.close(io);
-    try testing.expectError(
-        error.UnsupportedDirectIo,
-        File.open(io, tmp.dir, "e.bin", .{ .truncate = true, .direct = true }),
-    );
-    const check = try File.open(io, tmp.dir, "e.bin", .{ .mode = .read_only });
-    defer check.close(io);
-    try expect_length(check, 6); // the rejected open must not have truncated
 }
 
 test "file: a copied File value operates on the same underlying file" {

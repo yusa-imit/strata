@@ -54,7 +54,6 @@ const Case = struct {
 /// Fails unless the file holds exactly `expected`; reads through the inner `Io` only.
 fn expect_contents(f: File, expected: []const u8) !void {
     assert(expected.len <= 64);
-    assert(!f.direct);
     assert(expected.len > 0);
     try testing.expectEqual(@as(u64, expected.len), try f.length(testing.io));
     var buf: [64]u8 = undefined;

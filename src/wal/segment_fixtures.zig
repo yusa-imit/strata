@@ -147,29 +147,28 @@ pub fn raw_open(dir: Io.Dir, index: u32) !File {
     assert(index >= 1);
     const name = name_of(index);
     const f = try File.open(testing.io, dir, &name, .{});
-    assert(!f.direct);
+    assert(f.sync_policy == .fdatasync); // The default
     return f;
 }
 
 pub fn flip_bit(f: File, offset: u64, bit: u3) !void {
     assert(offset < file_mod.offset_max);
-    assert(!f.direct);
     var byte: [1]u8 = undefined;
     try f.readAtAll(testing.io, &byte, offset);
     const before = byte[0];
     byte[0] ^= @as(u8, 1) << bit;
-    assert(byte[0] != before);
+    assert(@popCount(byte[0] ^ before) == 1);
     try f.writeAtAll(testing.io, &byte, offset);
 }
 
 pub fn expect_length(f: File, want: u64) !void {
     assert(want <= file_mod.offset_max);
-    assert(!f.direct);
     try testing.expectEqual(want, try f.length(testing.io));
 }
 
 pub fn expect_open_error(want: anyerror, dir: Io.Dir, index: u32) !void {
     assert(index >= 1);
+    assert(want != error.OutOfMemory); // Not about the file
     try testing.expectError(want, Segment.open(testing.io, dir, index, opts(.none)));
 }
 
@@ -186,7 +185,7 @@ pub fn expect_open_ok(dir: Io.Dir, index: u32, first_lsn: Lsn) !void {
 
 pub fn expect_file_bytes(f: File, want: []const u8) !void {
     assert(want.len > 0);
-    assert(!f.direct);
+    assert(want.len <= file_mod.offset_max);
     try expect_length(f, want.len);
     const got = try testing.allocator.alloc(u8, want.len);
     defer testing.allocator.free(got);
