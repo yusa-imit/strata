@@ -556,7 +556,7 @@ pub const Store = struct {
     }
 
     /// For the one who has the turn: whether what it would build on was taken back.
-    fn are_lost(self: *Store, io: Io) bool {
+    pub fn are_lost(self: *Store, io: Io) bool {
         assert(self.writing);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);

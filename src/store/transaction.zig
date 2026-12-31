@@ -490,6 +490,32 @@ pub const Transaction = struct {
         assert(self.state == .started);
     }
 
+    /// For a caller of `propose` that holds something meanwhile which `Store.settle` waits for.
+    /// Unless fewer than `pages_max` changed pages are in memory, puts them into the log, as soon
+    /// as the commit that this one builds on counts. So `propose` waits for nobody afterwards, and
+    /// has little that it must keep in memory. `Failed` if that commit was taken back.
+    pub fn log_ahead(self: *Transaction, io: Io, pages_max: u32) Error!void {
+        assert(pages_max >= 1);
+        if (self.state != .open) return error.Failed;
+        if (self.store.on_disk() == null) return;
+        if (self.resident < @min(pages_max, self.store.options.transaction_pages_max)) return;
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        errdefer self.state = .failed;
+        try self.store.await_settled(io, self.base);
+        try self.log_pages(io, .all, .log);
+        assert(self.first_lsn > 0);
+    }
+
+    /// Whether the commit that this one builds on was taken back. Then all that it has read never
+    /// came to be, and only `rollback` is left.
+    pub fn has_lost_base(self: *Transaction, io: Io) bool {
+        assert(self.state == .open or self.state == .failed);
+        assert(self.base == self.store.committed);
+        return self.store.are_lost(io);
+    }
+
     /// As `commit_start`, for a commit that counts only once somebody else has it too (ADR-0007
     /// section 5). It is `lsn`, and `commit_finish` waits until `Store.settle` says that it counts,
     /// or `Store.take_back` that it does not. Until then it is nowhere but in memory, and the next

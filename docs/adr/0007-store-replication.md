@@ -104,6 +104,8 @@ there is nothing to take back. This follows from it:
 - If the log does not take what counts, the store is as after a failed sync: `begin_write` is
   `Failed` until it is opened again. The others have a commit then that this one has not.
 - Memory holds what is proposed. The caller decides how much that may be, by how many it lets wait.
+  A large transaction can put its pages into the log ahead (`Transaction.log_ahead`), which waits
+  until it is the only one. Then only its commit is held.
 
 This is for a store with `Options.is_commit_synced` off. With it, a commit that the others have
 could still be lost here because the disk fails.

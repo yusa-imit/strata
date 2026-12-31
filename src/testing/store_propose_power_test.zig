@@ -242,7 +242,12 @@ const Life = struct {
         tx.note_set(note);
         assert(number > life.settled);
         switch (how) {
-            .propose => try tx.propose(over),
+            .propose => {
+                if (life.random.uintLessThan(u32, 4) == 0) {
+                    try tx.log_ahead(over, life.random.intRangeAtMost(u32, 1, 8));
+                }
+                try tx.propose(over);
+            },
             .commit => {
                 try tx.await_base(over);
                 life.settling = number;

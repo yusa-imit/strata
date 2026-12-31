@@ -329,6 +329,58 @@ test "propose: a large transaction waits before it puts pages into the log" {
     }
 }
 
+test "propose: what is in the log ahead of it need not be held" {
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    const over = fixture.over();
+    const store = &fixture.store;
+    comptime assert(fixtures.small.transaction_pages_max > 4);
+
+    for ([_]bool{ false, true, true }, 1..) |is_agreed, value| {
+        var tx: Transaction = undefined;
+        try fixtures.begin(store, over, &tx);
+        for (0..3) |_| _ = try fixtures.create(&tx, over, value);
+        try tx.log_ahead(over, 4); // There are not that many.
+        try testing.expectEqual(0, tx.first_lsn);
+        try tx.log_ahead(over, 3);
+        const end = store.disk.?.log.?.writer.next_lsn;
+        try testing.expect(end > tx.first_lsn + 3 * store.page_size);
+        try fixtures.put(&tx, over, fixture.id, value);
+        try testing.expect(!tx.has_lost_base(over));
+        try tx.propose(over);
+        // The page that has changed since, and page 1.
+        const held = tx.lsn - end;
+        try testing.expect(held > 2 * store.page_size);
+        try testing.expect(held < 3 * store.page_size);
+
+        if (is_agreed) try store.settle(over, tx.lsn) else store.take_back(over);
+        if (is_agreed) {
+            try tx.commit_finish(over);
+        } else {
+            try testing.expectError(error.Failed, tx.commit_finish(over));
+            tx.rollback(over);
+        }
+        try testing.expectEqual(if (is_agreed) value else 0, try fixture.seen());
+        try fixture.restart();
+        try testing.expectEqual(if (is_agreed) value else 0, try fixture.seen());
+    }
+
+    // Without waiting for a word, it finds out that there is nothing to build on.
+    var first: Transaction = undefined;
+    try fixture.propose(&first);
+    var tx: Transaction = undefined;
+    try fixtures.begin(store, over, &tx);
+    _ = try fixtures.create(&tx, over, 9);
+    store.take_back(over);
+    try testing.expect(tx.has_lost_base(over));
+    try testing.expectError(error.Failed, tx.log_ahead(over, 1));
+    try testing.expectError(error.Failed, tx.propose(over));
+    tx.rollback(over);
+    try testing.expectError(error.Failed, first.commit_finish(over));
+    first.rollback(over);
+}
+
 test "propose: whoever must not go on without the last commit waits for the word on it" {
     var fixture: Fixture = undefined;
     try fixture.init(true);
