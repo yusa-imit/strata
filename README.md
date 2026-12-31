@@ -2,7 +2,7 @@
 
 > Layers beneath the data — WAL, pages, and a key-value engine for Zig
 
-strata는 플랫폼 파일 I/O 추상화(fsync 정책, mmap, 락), 체크섬이 붙은 페이지 계층과 CLOCK 버퍼 풀, 세그먼트 WAL과 그룹 커밋·체크포인트·크래시 복구, 페이지 기반 B+Tree와 LSM 트리, 그리고 그 위의 임베디드 KV 엔진(RocksDB/LMDB 포지션)과 스트리밍 스냅샷 포맷을 제공한다. silica 스토리지 엔진의 범용 부분을 추출한 것이며, zoltraak의 AOF/RDB, zr의 캐시 스토어, synod의 LogStore가 이 위로 이식된다.
+strata는 플랫폼 파일 I/O 추상화(fsync 정책, mmap, 락), 체크섬이 붙은 페이지 계층과 CLOCK 버퍼 풀, 세그먼트 WAL과 그룹 커밋·체크포인트·크래시 복구, 페이지 기반 B+Tree, 그리고 그 위의 임베디드 KV 엔진(RocksDB/LMDB 포지션)과 스트리밍 스냅샷 포맷을 제공한다. silica 스토리지 엔진의 범용 부분을 추출한 것이며, zoltraak의 AOF/RDB, zr의 캐시 스토어, synod의 LogStore가 이 위로 이식된다.
 
 [![CI](https://github.com/yusa-imit/strata/workflows/CI/badge.svg)](https://github.com/yusa-imit/strata/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,8 +13,7 @@ strata는 플랫폼 파일 I/O 추상화(fsync 정책, mmap, 락), 체크섬이 
 ## Status
 
 `codec`, `file` (without mmap), `page`, `cache`, `wal`, `btree`, `store`, `kv` and the `testing` crash
-harness are real, tested code. `lsm` and `snapshot` are still stubs (a doc comment and an `Error`
-set). silica keeps its databases in a `store`, and zoltraak and synod their logs in a `wal`. 안정
+harness are real, tested code. `snapshot` is still a stub (a doc comment and an `Error` set). silica keeps its databases in a `store`, and zoltraak and synod their logs in a `wal`. 안정
 릴리즈 전까지 API는 변경될 수 있다.
 
 ## Modules
@@ -28,7 +27,6 @@ set). silica keeps its databases in a `store`, and zoltraak and synod their logs
 | `strata.wal` | Segmented write-ahead log: frames, group-commit writer, reader, checkpoint, recovery. | Landed |
 | `strata.btree` | Page-based B+Tree: slotted nodes, split/merge, overflow pages, range cursors, WAL-logged insert/delete. | Landed (bulk load planned) |
 | `strata.store` | Pages that change in transactions, for consumers with data structures of their own: snapshot reads that never wait, one writer, savepoints, one sync for all commits that wait for it, one file. | Landed |
-| `strata.lsm` | LSM tree: skiplist memtable, SSTable (blocks, index, bloom), compaction, manifest. | Planned |
 | `strata.kv` | Embedded KV engine on the B+Tree: Db open/get/put/delete/scan, WriteBatch, checkpoint. | Landed (Snapshot planned) |
 | `strata.snapshot` | Streaming snapshot writer/reader with versioned chunked format. | Planned |
 | `strata.testing` | Crash-injection harness (torn writes, truncation at arbitrary offsets), differential model. | Landed (model planned) |
