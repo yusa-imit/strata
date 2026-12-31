@@ -38,6 +38,8 @@ All notable changes to this project are documented in this file. The format foll
   get 1.15 times as many commits, and 32 get 1.2 times as many. With `Options.write_back_by` set to
   `.caller` no commit waits: somebody else calls `Store.write_back_log`. `wal.reclaim.Reclaim.below` may run
   beside the one who appends to the log.
+- A transaction or a snapshot of a `store.Store` begins faster: to check page 1 took most of the
+  time.
 - A savepoint that is released no longer leaves copies of pages that the savepoint before it has
   kept already. A transaction with one savepoint around thousands of statements, each with its own,
   kept a copy of each page for each of them until the end.
