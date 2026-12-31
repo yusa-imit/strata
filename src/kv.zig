@@ -1,17 +1,8 @@
-//! strata.kv — Embedded KV engine: Db open/get/put/delete/scan, WriteBatch, Snapshot,
-//! engine selection.
+//! strata.kv — Embedded KV engine: Db open/get/put/delete/scan, WriteBatch.
 //!
-//! Planned files (see docs/PRD.md):
-//!   - `kv/db.zig`
-//!   - `kv/batch.zig`
-//!   - `kv/iterator.zig` (landed)
-//!   - `kv/snapshot.zig`
-//!
-//! Landed so far: `kv/db.zig` (`Db`: create, open with crash recovery, put, get, delete,
+//! Files: `kv/db.zig` (`Db`: create, open with crash recovery, put, get, delete,
 //! checkpoint, flush, close; ADR-0005) and `kv/batch.zig` (`WriteBatch`) and `kv/iterator.zig`
 //! (`Db.scan`, `Range`, `Iterator`), and `kv/free_list.zig` (the free list check on open).
-//!
-//! Status: in progress. Public declarations are added as PRD phases land.
 
 const std = @import("std");
 

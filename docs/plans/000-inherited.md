@@ -50,7 +50,8 @@
 
 ## Phase 6 — Snapshot & Integration
 
-- [ ] 6A `snapshot/{writer,reader}.zig`
+- 6A `snapshot/{writer,reader}.zig`: dropped on 2026-12-31. `store.Snapshot.write_to` writes a commit into a
+  stream, and a backup of a `kv.Db` is a scan.
 - [ ] 6B synod LogStore adapter
 - [ ] 6C zoltraak AOF on strata WAL (PoC)
 - [ ] 6D silica page/cache/wal on strata (PoC)

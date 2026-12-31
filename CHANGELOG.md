@@ -42,6 +42,10 @@ All notable changes to this project are documented in this file. The format foll
   kept already. A transaction with one savepoint around thousands of statements, each with its own,
   kept a copy of each page for each of them until the end.
 
+### Removed
+- `strata.snapshot`, which was a name without code. `store.Snapshot.write_to` writes a commit into a
+  stream and `copy_to` into a file, and a backup of a `kv.Db` is a scan.
+
 ### Fixed
 - A `store.Transaction` failed with `InputOutput` when its log had about as many segments as a
   process may have open files, which is 1024 on most systems and 256 on macOS. The store kept a
