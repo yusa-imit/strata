@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !void {
     defer assert(args.len >= 1); // unchanged by any branch below.
 
     var stdout_buffer: [512]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
     const out = &stdout_writer.interface;
 
     const cmd = if (args.len > 1) args[1] else "--help";

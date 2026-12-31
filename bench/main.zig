@@ -139,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
     const wal_options = try wal_options_resolve(io, filter, wal_size);
 
     var buffer: [1024]u8 = undefined;
-    var file_writer = std.Io.File.stdout().writer(io, &buffer);
+    var file_writer = std.Io.File.stdout().writerStreaming(io, &buffer);
     const out = &file_writer.interface;
 
     var name_buffer: [pool_bench.name_len_max]u8 = undefined;
@@ -181,7 +181,7 @@ fn wal_options_resolve(
 ) !wal_bench.Options {
     var options = options_baseline.wal;
     var buffer: [512]u8 = undefined;
-    var file_writer = std.Io.File.stderr().writer(io, &buffer);
+    var file_writer = std.Io.File.stderr().writerStreaming(io, &buffer);
     const err_out = &file_writer.interface;
     options.log_bytes = wal_bench.log_bytes_parse(wal_size) catch |err| {
         try wal_bench.usage_write(err_out, err);
