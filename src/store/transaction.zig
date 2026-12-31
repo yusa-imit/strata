@@ -92,6 +92,8 @@ pub const Transaction = struct {
     points: savepoint.Points,
     /// Its commit, or the one it builds on if it has changed nothing, once it is `started`.
     lsn: Lsn,
+    /// It waits for `Store.settle`.
+    is_proposed: bool,
     /// Its commit has found that the log is long, and whoever commits has to write it back.
     writes_back: bool,
     state: State,
@@ -112,6 +114,7 @@ pub const Transaction = struct {
             .first_lsn = 0,
             .points = .empty,
             .lsn = 0,
+            .is_proposed = false,
             .writes_back = false,
             .state = .open,
         };
@@ -318,7 +321,7 @@ pub const Transaction = struct {
         try self.read_image(io, id, page.at, page.bytes);
     }
 
-    /// Reads an image that this transaction has put into the log.
+    /// Reads an image that this transaction has put into the log, or behind it.
     pub fn read_image(self: *Transaction, io: Io, id: u32, at: Lsn, buf: []u8) Error!void {
         assert(at >= self.first_lsn);
         assert(buf.len == self.store.page_size);
@@ -351,7 +354,9 @@ pub const Transaction = struct {
         defer _ = io.swapCancelProtection(before);
 
         const resident_before = self.resident;
-        try self.log_pages(io, .not_held);
+        // The log goes on only behind commits that count.
+        try self.store.await_settled(io, self.base);
+        try self.log_pages(io, .not_held, .log);
         var it = self.pages.valueIterator();
         while (it.next()) |page| {
             if (page.bytes.len == 0 or page.pins > 0) continue;
@@ -364,8 +369,8 @@ pub const Transaction = struct {
 
     const Which = enum { all, not_held };
 
-    /// Puts the changed pages into the log that are not there as they are now.
-    fn log_pages(self: *Transaction, io: Io, which: Which) Error!void {
+    /// Puts the changed pages into the log that are not there as they are now, or behind it.
+    fn log_pages(self: *Transaction, io: Io, which: Which, where: disk_mod.Where) Error!void {
         const gpa = self.store.gpa;
         const disk = &self.store.disk.?;
         var images: std.ArrayList(Image) = .empty;
@@ -389,7 +394,7 @@ pub const Transaction = struct {
         }
         var rest: []const Image = images.items;
         while (rest.len > 0) {
-            const appended = try disk.append_images(io, gpa, rest);
+            const appended = try disk.append_images(io, gpa, where, rest);
             assert(appended.count >= 1);
             if (self.first_lsn == 0) self.first_lsn = appended.lsn;
             for (rest[0..appended.count], 0..) |image, position| {
@@ -480,29 +485,87 @@ pub const Transaction = struct {
     /// transaction builds on this one, but readers do not see it yet. `commit_finish` has to follow
     /// soon, since after a failure `begin_write` waits for it. On error only `rollback` is left.
     pub fn commit_start(self: *Transaction, io: Io) Error!void {
+        assert(self.store.writing);
+        try self.start(io, .log);
+        assert(self.state == .started);
+    }
+
+    /// For a caller of `propose` that holds something meanwhile which `Store.settle` waits for.
+    /// Unless fewer than `pages_max` changed pages are in memory, puts them into the log, as soon
+    /// as the commit that this one builds on counts. So `propose` waits for nobody afterwards, and
+    /// has little that it must keep in memory. `Failed` if that commit was taken back.
+    pub fn log_ahead(self: *Transaction, io: Io, pages_max: u32) Error!void {
+        assert(pages_max >= 1);
+        if (self.state != .open) return error.Failed;
+        if (self.store.on_disk() == null) return;
+        if (self.resident < @min(pages_max, self.store.options.transaction_pages_max)) return;
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        errdefer self.state = .failed;
+        try self.store.await_settled(io, self.base);
+        try self.log_pages(io, .all, .log);
+        assert(self.first_lsn > 0);
+    }
+
+    /// Whether the commit that this one builds on was taken back. Then all that it has read never
+    /// came to be, and only `rollback` is left.
+    pub fn has_lost_base(self: *Transaction, io: Io) bool {
+        assert(self.state == .open or self.state == .failed);
+        assert(self.base == self.store.committed);
+        return self.store.are_lost(io);
+    }
+
+    /// As `commit_start`, for a commit that counts only once somebody else has it too (ADR-0007
+    /// section 5). It is `lsn`, and `commit_finish` waits until `Store.settle` says that it counts,
+    /// or `Store.take_back` that it does not. Until then it is nowhere but in memory, and the next
+    /// transactions build on it. Only with `Options.is_commit_synced` off, for a commit that the
+    /// others have must not be lost because this disk fails.
+    pub fn propose(self: *Transaction, io: Io) Error!void {
+        assert(self.store.writing);
+        if (self.store.on_disk() != null) assert(!self.store.options.is_commit_synced);
+        try self.start(io, .held);
+        assert(self.state == .started);
+    }
+
+    fn start(self: *Transaction, io: Io, where: disk_mod.Where) Error!void {
         if (self.state != .open) return error.Failed;
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
 
         errdefer self.state = .failed;
-        try self.write_meta(io);
         const store = self.store;
+        switch (where) {
+            .log => try store.await_settled(io, self.base),
+            .held => try store.await_unproposed(io, self.base),
+        }
+        try self.write_meta(io);
         const has_changes = self.pages.count() > 0;
         if (has_changes) {
-            if (store.on_disk() != null) try self.log_pages(io, .all);
+            errdefer if (where == .held) self.unhold(io);
+            if (store.on_disk() != null) try self.log_pages(io, .all, where);
             try self.reserve(io); // From the commit frame on nothing may fail for lack of memory.
-        }
-        self.lsn = if (!has_changes)
-            self.base
-        else if (store.on_disk()) |disk|
-            try disk.append_commit(io, store.gpa, self.first_lsn)
-        else
-            store.committed + 1;
+            self.lsn = if (store.on_disk()) |disk| switch (where) {
+                .log => try disk.append_commit(io, store.gpa, self.first_lsn),
+                .held => try disk.hold_commit(io, store.gpa, self.first_lsn),
+            } else store.committed + 1;
+        } else self.lsn = self.base;
+        self.is_proposed = has_changes and where == .held;
         self.publish(io);
-        self.writes_back = has_changes and write_back.note_length(store);
+        self.writes_back = has_changes and where == .log and write_back.note_length(store);
         self.points.deinit(store.gpa);
         self.state = .started;
         store.end_turn(io);
+    }
+
+    /// The commit has failed, so what it has put behind the log goes. All that was held before is
+    /// of commits up to `base`.
+    fn unhold(self: *Transaction, io: Io) void {
+        const store = self.store;
+        assert(store.writing);
+        assert(self.base == store.committed);
+        const disk = store.on_disk() orelse return;
+        disk.drop_held(io, store.gpa, self.base + 1);
     }
 
     /// The second half: waits until the changes are durable, and with them all that was committed
@@ -529,6 +592,10 @@ pub const Transaction = struct {
         }
         self.pages.deinit(store.gpa);
         self.state = .done;
+        // `Store.settle` has noted it for one that was proposed.
+        if (self.is_proposed and store.options.write_back_by == .committer) {
+            self.writes_back = store.is_write_back_due();
+        }
         if (self.writes_back) write_back.if_long(store, io);
     }
 
@@ -566,6 +633,8 @@ pub const Transaction = struct {
 
         store.committed = self.lsn; // Until here nobody has looked for the new versions.
         store.finishing += 1;
+        // If those before it are lost, so is this one.
+        if (self.is_proposed and store.proposals == .none) store.proposals = .open;
     }
 
     fn publish_page(self: *Transaction, io: Io, lsn: Lsn, id: u32, page: *Page) void {

@@ -19,11 +19,15 @@
 //! that of somebody without the turn, `has_failed` finds out. A failed sync of
 //! the page file is no harm to the log: the next attempt writes the same pages again.
 //!
-//! Thread-safety: `lock` guards `files` and `page_end`. `locate` and `read` may be called by
-//! anyone. Whoever holds `Store.moving` owns the page file and page 0, and moves `needed_from`:
+//! Commits that somebody else has to agree to first are not in the log but in `held`, with the LSNs
+//! that they will have there. While there is one, the end of the log belongs to whoever calls
+//! `release_held`, and the one who has the turn puts its frames behind the others in `held`.
+//!
+//! Thread-safety: `lock` guards `files`, `held` and `page_end`. `locate` and `read` may be called
+//! by anyone. Whoever holds `Store.moving` owns the page file and page 0, and moves `needed_from`:
 //! `begin_pages`, `write_page`, `sync_pages` and `advance` are for that one. Whoever has the
-//! store's turn to write owns the end of the log, and calls the rest. To make a log or an end of
-//! one, `start_log` and `retire`, takes both.
+//! store's turn to write owns the end of the log, but for what `held` says, and calls the rest. To
+//! make a log or an end of one, `start_log` and `retire`, takes both.
 //! Allocation: the writer and its buffer while there is a log, and the list in `files`, from the
 //! `gpa` of each call.
 
@@ -40,6 +44,7 @@ const segment = @import("../wal/segment.zig");
 const Reclaim = @import("../wal/reclaim.zig").Reclaim;
 const Writer = @import("../wal/writer.zig").Writer;
 const errors = @import("errors.zig");
+const Held = @import("held.zig").Held;
 const log_dir = @import("log_dir.zig");
 const LogFiles = @import("log_files.zig").LogFiles;
 const Hold = @import("log_files.zig").Hold;
@@ -59,8 +64,11 @@ const zeros_ahead: u32 = 1 << 20;
 pub const Image = struct { id: u32, bytes: []u8 };
 /// `count` images went into the frame at `lsn`.
 pub const Appended = struct { lsn: Lsn, count: u32 };
-/// Where a version of a page is, held until `read` is through.
-pub const Place = union(enum) { log: Hold, pages: u64 };
+/// Where a version of a page is, held until `read` is through. `held` is an image that may get into
+/// the log meanwhile.
+pub const Place = union(enum) { log: Hold, held: Lsn, pages: u64 };
+/// Whether a frame goes into the log now, or to those that wait for an agreement.
+pub const Where = enum { log, held };
 
 /// Where in the log the image number `position` of the `page_images` frame at `lsn` begins.
 pub fn image_at(lsn: Lsn, page_size: u32, position: u32) Lsn {
@@ -85,6 +93,9 @@ pub const Disk = struct {
     /// for the one who has the turn looks how long the log is.
     needed_from: Lsn,
     failed: bool,
+    /// A commit that counts could not be put into the log. Atomic, for `release_held` sets it
+    /// without the turn, and `has_failed` finds it.
+    is_behind: bool,
     /// This process has seen a sync of page 0 succeed. One that it only read may be on the disk
     /// as it was before, if the sync of the process before has failed.
     is_page0_sure: bool,
@@ -93,6 +104,7 @@ pub const Disk = struct {
     /// a new one. Before `lock`, if both are.
     log_use: Io.Mutex,
     files: LogFiles,
+    held: Held,
     /// Pages that the page file has room for; `pages.page_count` for readers.
     page_end: u32,
 
@@ -115,6 +127,7 @@ pub const Disk = struct {
         defer self.lock.unlock(io);
 
         if (at) |lsn| {
+            if (self.held.first()) |first| if (lsn > first.lsn) return .{ .held = lsn };
             const hold = self.files.acquire(io, lsn) catch |err| return map(err);
             return .{ .log = hold };
         }
@@ -126,7 +139,14 @@ pub const Disk = struct {
     pub fn read(self: *Disk, io: Io, id: u32, place: Place, buf: []u8) Error!void {
         assert(buf.len == self.pages.page_size);
         assert(id >= 1);
-        switch (place) {
+        now: switch (place) {
+            .held => |at| {
+                self.lock.lockUncancelable(io);
+                const is_there = self.held.read(at, buf);
+                self.lock.unlock(io);
+                if (is_there) break :now;
+                continue :now try self.locate(io, id, at); // The log has it by now.
+            },
             .log => |hold| {
                 const result = hold.read(io, buf);
                 self.lock.lockUncancelable(io);
@@ -221,22 +241,60 @@ pub const Disk = struct {
         assert(self.files.newest() == current.index);
     }
 
+    /// Where the next frame of the one who has the turn begins.
+    fn next_frame(self: *Disk, io: Io, where: Where) Error!Lsn {
+        const log = self.log.?;
+        self.lock.lockUncancelable(io);
+        const held_end = self.held.end();
+        self.lock.unlock(io);
+        if (held_end) |lsn| {
+            assert(where == .held);
+            return lsn;
+        }
+        // Nothing is held, so nobody else is at the end of the log.
+        self.note_failure(log.writer.settle(io)) catch |err| return map(err);
+        assert(log.writer.next_lsn >= frame.lsn_first);
+        return log.writer.next_lsn;
+    }
+
+    /// Puts a frame at `lsn`, which `next_frame` has said.
+    fn put_frame(
+        self: *Disk,
+        io: Io,
+        gpa: Allocator,
+        where: Where,
+        lsn: Lsn,
+        frame_type: frame.Type,
+        parts: []const []const u8,
+    ) Error!void {
+        assert(parts.len >= 1);
+        if (where == .held) {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            return self.held.push(gpa, lsn, frame_type, parts);
+        }
+        const log = self.log.?;
+        const appended = log.writer.append_parts_settled(io, frame_type, parts);
+        const actual_lsn = self.note_failure(appended) catch |err| return map(err);
+        assert(actual_lsn == lsn); // Not even a new segment changes it.
+        return self.note_segment(io, gpa, log);
+    }
+
     /// Stamps the first of `images`, which are in ascending order of their ids, and appends them in
     /// one frame. Says how many they were. They count for nothing until a commit names them.
     pub fn append_images(
         self: *Disk,
         io: Io,
         gpa: Allocator,
+        where: Where,
         images: []const Image,
     ) Error!Appended {
         assert(images.len >= 1);
         assert(!self.failed);
-        const log = self.log.?;
         const page_size = self.pages.page_size;
         const room = @divFloor(frame.payload_bytes_max - frame.images_prefix_size, 4 + page_size);
         const count: u32 = @intCast(@min(images.len, images_max, room));
-        self.note_failure(log.writer.settle(io)) catch |err| return map(err);
-        const lsn = log.writer.next_lsn;
+        const lsn = try self.next_frame(io, where);
 
         var prefix: [frame.images_prefix_size]u8 = undefined;
         std.mem.writeInt(u32, prefix[0..4], count, .little);
@@ -253,12 +311,63 @@ pub const Disk = struct {
             parts[1 + 2 * position] = &ids[position];
             parts[2 + 2 * position] = image.bytes;
         }
-        const all = parts[0 .. 1 + 2 * count];
-        const appended = log.writer.append_parts_settled(io, .page_images, all);
-        const actual_lsn = self.note_failure(appended) catch |err| return map(err);
-        assert(actual_lsn == lsn); // Not even a new segment changes it.
-        try self.note_segment(io, gpa, log);
+        try self.put_frame(io, gpa, where, lsn, .page_images, parts[0 .. 1 + 2 * count]);
         return .{ .lsn = lsn, .count = count };
+    }
+
+    /// As `append_commit`, for a commit that goes to the log only with `release_held`. After an
+    /// error nothing has happened.
+    pub fn hold_commit(self: *Disk, io: Io, gpa: Allocator, first_lsn: Lsn) Error!Lsn {
+        assert(!self.failed);
+        const lsn = try self.next_frame(io, .held);
+        assert(first_lsn < lsn);
+        const payload = frame.commit_payload(first_lsn);
+        try self.put_frame(io, gpa, .held, lsn, .commit, &.{&payload});
+        return lsn;
+    }
+
+    /// Puts the held frames up to the one at `upto` into the log. For one at a time, who does not
+    /// need the turn. After an error `has_failed` is true.
+    pub fn release_held(self: *Disk, io: Io, gpa: Allocator, upto: Lsn) Error!void {
+        assert(upto < frame.lsn_limit);
+        errdefer @atomicStore(bool, &self.is_behind, true, .release);
+        while (true) {
+            self.lock.lockUncancelable(io);
+            const first = self.held.first();
+            self.lock.unlock(io);
+            const next = first orelse return;
+            if (next.lsn > upto) return;
+            // It stays where it is: whoever has the turn only puts others behind it.
+            const log = self.log.?;
+            const parts = [_][]const u8{next.payload};
+            const lsn = log.writer.append_parts_settled(io, next.type, &parts) catch |err|
+                return map(err);
+            assert(lsn == next.lsn);
+            try self.note_segment(io, gpa, log);
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            self.held.pop(gpa);
+        }
+    }
+
+    /// Forgets the held frames from `lsn` on, whose commits do not come. For the one who has the
+    /// turn, while nobody is in `release_held` for them.
+    pub fn drop_held(self: *Disk, io: Io, gpa: Allocator, lsn: Lsn) void {
+        assert(lsn >= frame.lsn_first);
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+
+        self.held.cut(gpa, lsn);
+        if (self.held.first()) |first| assert(first.lsn < lsn);
+    }
+
+    /// Whether some frames wait for an agreement.
+    pub fn has_held(self: *Disk, io: Io) bool {
+        assert(self.pages.page_count >= 1);
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+
+        return self.held.first() != null;
     }
 
     /// Commits all images since `first_lsn`, the LSN of the first frame with one, and returns the
@@ -267,6 +376,7 @@ pub const Disk = struct {
     pub fn append_commit(self: *Disk, io: Io, gpa: Allocator, first_lsn: Lsn) Error!Lsn {
         assert(first_lsn >= @atomicLoad(Lsn, &self.needed_from, .monotonic));
         assert(!self.failed);
+        assert(!self.has_held(io));
         const log = self.log.?;
         assert(first_lsn < log.writer.next_lsn);
         const payload = frame.commit_payload(first_lsn);
@@ -289,6 +399,7 @@ pub const Disk = struct {
         };
         assert(log.writer.options.segments_max == segments_max);
         if (@atomicLoad(bool, &log.writer.failed, .acquire)) self.failed = true;
+        if (@atomicLoad(bool, &self.is_behind, .acquire)) self.failed = true;
         return self.failed;
     }
 
@@ -332,6 +443,7 @@ pub const Disk = struct {
     /// The log goes on in a new segment, so that `advance` can delete all that is there now.
     pub fn cut_log(self: *Disk, io: Io, gpa: Allocator) Error!void {
         assert(!self.failed);
+        assert(!self.has_held(io));
         const log = self.log.?;
         assert(log.writer.next_lsn > self.needed_from);
         self.note_failure(log.writer.start_segment(io)) catch |err| return map(err);
@@ -389,6 +501,7 @@ pub const Disk = struct {
     /// `failed`. After an error `failed` is true, and calling it again is right.
     pub fn retire(self: *Disk, io: Io, gpa: Allocator) Error!void {
         const log = self.log orelse return;
+        assert(!self.has_held(io));
         errdefer self.failed = true;
         const start_lsn = @max(log.writer.next_lsn + 1, self.pages.log_start_lsn);
         try self.detach(io, start_lsn);
@@ -402,6 +515,7 @@ pub const Disk = struct {
             self.log = null;
         }
         self.failed = false;
+        self.is_behind = false;
         self.delete_log(io, dir);
         self.check_invariants();
     }
@@ -432,6 +546,7 @@ pub const Disk = struct {
         assert(self.log_name.len > log_dir.suffix.len);
         self.files.forget(io, null);
         self.files.deinit(io, gpa);
+        self.held.deinit(gpa);
         if (self.log) |log| {
             log.writer.deinit(io, gpa);
             log.dir.close(io);

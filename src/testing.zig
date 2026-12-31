@@ -53,8 +53,10 @@ test {
     _ = @import("testing/log_power_test.zig");
     _ = @import("testing/store_power_test.zig");
     _ = @import("testing/store_group_power_test.zig");
+    _ = @import("testing/store_propose_power_test.zig");
     _ = @import("testing/store_sync_power_test.zig");
     _ = @import("testing/store_group_threads_test.zig");
+    _ = @import("testing/store_propose_threads_test.zig");
     _ = @import("testing/store_threads_test.zig");
 }
 

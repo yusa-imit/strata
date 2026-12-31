@@ -8,6 +8,11 @@ All notable changes to this project are documented in this file. The format foll
 ## [Unreleased]
 
 ### Added
+- `store.Transaction.propose` makes a commit that counts only once others have it too, as in a
+  database that runs on three machines. The next transactions build on it meanwhile, so commits no
+  longer wait for each other's round trips. `Store.settle` says up to where they count, and
+  `Store.take_back` that the rest does not. `Transaction.log_ahead` is for a large one, which would
+  take much memory while it waits.
 - `store.Transaction.changes_in_parts` tells what a transaction has changed in parts of a size that
   the caller chooses, so that a large one can go to another store without being in memory as a whole.
   `apply_changes` takes one part after the other.
