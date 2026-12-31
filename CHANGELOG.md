@@ -8,6 +8,10 @@ All notable changes to this project are documented in this file. The format foll
 ## [Unreleased]
 
 ### Added
+- `store.Snapshot.changes_since` tells what makes one commit out of an older one, in the form that
+  `Transaction.apply_changes` takes. For an archive of a database, or a copy that follows it: a page
+  that many commits have changed is told once. `Store.close_lsn` closes a store and says where the
+  next `open` begins, so that the archive knows whether it has all commits.
 - `store.Transaction.propose` makes a commit that counts only once others have it too, as in a
   database that runs on three machines. The next transactions build on it meanwhile, so commits no
   longer wait for each other's round trips. `Store.settle` says up to where they count, and

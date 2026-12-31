@@ -1,6 +1,7 @@
 //! What a transaction has changed, as bytes, and the same change in another store (ADR-0007
 //! section 2). Two stores that began alike and get the same changes in the same order have the same
-//! pages under the same ids, whatever made the changes in the first one.
+//! pages under the same ids, whatever made the changes in the first one. The changes between two
+//! commits are told in the same way, as if one transaction had made them (section 6).
 //!
 //! Layout, little-endian: `version u32`, `page_size u32`, then the meta page as it is in the end,
 //! without the note: `page_count u32`, `free_head u32`, `free_count u32`; `pages_count u32`; and
@@ -12,14 +13,15 @@
 //! A page that the last commit does not use may have other bytes in each of the stores: nobody
 //! reads them, and a copy (`stream.zig`) leaves them out. So a page that was allocated is told in
 //! whole, and only one that the last commit uses by how it differs from there.
-//! Allocation: the list of ids and one page, from the store's `gpa`; `out` grows with the `gpa` of
-//! the call.
+//! Allocation: the list of ids, one page and, between two commits, a bit for each page, from the
+//! store's `gpa`; `out` grows with the `gpa` of the call.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const header = @import("../page/header.zig");
+const copy = @import("copy.zig");
 const Delta = @import("delta.zig").Delta;
 const delta = @import("delta.zig");
 const errors = @import("errors.zig");
@@ -29,6 +31,8 @@ const transaction = @import("transaction.zig");
 
 const Error = errors.Error;
 const Page = transaction.Page;
+const Snapshot = store_mod.Snapshot;
+const Store = store_mod.Store;
 const Transaction = transaction.Transaction;
 
 pub const WriteError = Error || error{ChangesTooLong};
@@ -59,9 +63,12 @@ pub fn write(
     return has_changes;
 }
 
-/// See `Transaction.changes_in_parts`.
+/// See `Transaction.changes_in_parts` and `Snapshot.changes_since`.
 pub const Parts = struct {
-    tx: *Transaction,
+    source: Source,
+    store: *Store,
+    /// As it is after the changes.
+    meta: Meta,
     /// The pages that may have changed. The ones from `index` on have not been told yet.
     ids: []const u32,
     index: usize = 0,
@@ -70,20 +77,55 @@ pub const Parts = struct {
     has_told: bool = false,
     is_over: bool = false,
 
+    /// Who has changed the pages.
+    const Source = union(enum) { transaction: *Transaction, commits: Commits };
+
     pub fn init(tx: *Transaction) Allocator.Error!Parts {
         assert(tx.store.writing);
         const ids = try changed_ids(tx);
-        errdefer tx.store.gpa.free(ids);
-        const scratch = try tx.store.gpa.alloc(u8, tx.store.page_size);
         assert(ids.len == tx.pages.count());
-        return .{ .tx = tx, .ids = ids, .scratch = scratch };
+        return .init_source(tx.store, .{ .transaction = tx }, tx.meta, ids);
+    }
+
+    /// The commits after `from` up to the one of `to`.
+    pub fn init_between(from: *const Snapshot, to: *const Snapshot, io: Io) Error!Parts {
+        assert(from.store == to.store);
+        assert(from.lsn <= to.lsn);
+        const store = to.store;
+        const meta = try to.read_meta(io);
+        const from_meta = try from.read_meta(io);
+        assert(from_meta.page_count <= meta.page_count); // It never shrinks.
+        var from_free = try copy.free_pages(from, io, from_meta);
+        errdefer from_free.deinit(store.gpa);
+        const ids = try ids_between(from, to, io, meta);
+        const commits: Commits =
+            .{ .from = from, .to = to, .from_meta = from_meta, .from_free = from_free };
+        return .init_source(store, .{ .commits = commits }, meta, ids);
+    }
+
+    /// Takes over `ids`, also if it fails.
+    fn init_source(
+        store: *Store,
+        source: Source,
+        meta: Meta,
+        ids: []const u32,
+    ) Allocator.Error!Parts {
+        errdefer store.gpa.free(ids);
+        assert(std.sort.isSorted(u32, ids, {}, std.sort.asc(u32)));
+        const scratch = try store.gpa.alloc(u8, store.page_size);
+        assert(scratch.len >= header.page_size_min);
+        return .{ .source = source, .store = store, .meta = meta, .ids = ids, .scratch = scratch };
     }
 
     pub fn deinit(self: *Parts) void {
         assert(self.index <= self.ids.len);
-        assert(self.scratch.len == self.tx.store.page_size);
-        self.tx.store.gpa.free(self.scratch);
-        self.tx.store.gpa.free(self.ids);
+        assert(self.scratch.len == self.store.page_size);
+        switch (self.source) {
+            .transaction => {},
+            .commits => |*commits| commits.from_free.deinit(self.store.gpa),
+        }
+        self.store.gpa.free(self.scratch);
+        self.store.gpa.free(self.ids);
         self.* = undefined;
     }
 
@@ -98,20 +140,17 @@ pub const Parts = struct {
         bytes_max: usize,
     ) WriteError!bool {
         assert(bytes_max > head_size);
-        assert(self.tx.store.writing);
         if (self.is_over) return false;
-        const tx = self.tx;
-        const meta = tx.meta;
         const start = out.items.len;
         errdefer out.shrinkRetainingCapacity(start);
         try out.appendNTimes(gpa, 0, head_size);
         var pages_count: u32 = 0;
         // Behind the last page there can be some that are left over from before a savepoint that
         // was rolled back: no page is there now.
-        while (self.index < self.ids.len and self.ids[self.index] < meta.page_count) {
+        while (self.index < self.ids.len and self.ids[self.index] < self.meta.page_count) {
             const id = self.ids[self.index];
             const end = out.items.len;
-            const has_changed = try write_page(tx, io, gpa, out, id, self.scratch);
+            const has_changed = try self.write_page(io, gpa, out, id);
             if (out.items.len - start > bytes_max) {
                 if (pages_count == 0) return error.ChangesTooLong;
                 out.shrinkRetainingCapacity(end); // The first one of the next part.
@@ -122,7 +161,7 @@ pub const Parts = struct {
         } else self.is_over = true;
 
         const is_empty = pages_count == 0 and
-            (self.has_told or !try meta_has_changed(tx, io));
+            (self.has_told or !try self.meta_has_changed(io));
         if (is_empty) {
             assert(self.is_over);
             out.shrinkRetainingCapacity(start);
@@ -131,10 +170,10 @@ pub const Parts = struct {
         self.has_told = true;
         const words: [head_words]u32 = .{
             version,
-            tx.store.page_size,
-            meta.page_count,
-            meta.head(),
-            meta.free_count,
+            self.store.page_size,
+            self.meta.page_count,
+            self.meta.head(),
+            self.meta.free_count,
             pages_count,
         };
         for (words, 0..) |word, index| {
@@ -143,9 +182,102 @@ pub const Parts = struct {
         assert(out.items.len - start <= bytes_max);
         return true;
     }
+
+    /// Returns false if the page is as it was before.
+    fn write_page(
+        self: *Parts,
+        io: Io,
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        id: u32,
+    ) Error!bool {
+        assert(id >= store_mod.page_id_first);
+        assert(id < self.meta.page_count);
+        return switch (self.source) {
+            .transaction => |tx| write_changed(tx, io, gpa, out, id, self.scratch),
+            .commits => |*commits| commits.write_page(io, gpa, out, id),
+        };
+    }
+
+    fn meta_has_changed(self: *const Parts, io: Io) Error!bool {
+        var before = switch (self.source) {
+            .transaction => |tx| before: {
+                assert(tx.base == tx.store.committed);
+                const base: Snapshot = .{ .store = tx.store, .lsn = tx.base };
+                break :before try base.read_meta(io);
+            },
+            .commits => |*commits| commits.from_meta,
+        };
+        assert(before.page_count <= self.meta.page_count);
+        before.note = self.meta.note;
+        return !std.meta.eql(before, self.meta);
+    }
 };
 
-fn changed_ids(tx: *Transaction) Allocator.Error![]u32 {
+/// Two commits that are being read, and so both of them stay.
+const Commits = struct {
+    from: *const Snapshot,
+    to: *const Snapshot,
+    from_meta: Meta,
+    from_free: copy.FreeSet,
+
+    /// Returns false if both commits have the same page.
+    fn write_page(
+        self: *const Commits,
+        io: Io,
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        id: u32,
+    ) Error!bool {
+        const page = try self.to.read(io, id);
+        defer self.to.release(io, page);
+        assert(page.bytes.len == self.to.store.page_size);
+
+        const was_used = id < self.from_meta.page_count and !self.from_free.isSet(id);
+        if (!was_used) {
+            try delta.append(gpa, out, id, null, page.bytes);
+            return true;
+        }
+        const base = try self.from.read(io, id);
+        defer self.from.release(io, base);
+        const from = header.header_size;
+        const is_of_same_type = base.page_type() == page.page_type();
+        const is_same = std.mem.eql(u8, base.bytes[from..], page.bytes[from..]);
+        if (is_of_same_type and is_same) return false;
+        try delta.append(gpa, out, id, if (is_of_same_type) base.bytes else null, page.bytes);
+        return true;
+    }
+};
+
+/// The pages in use at `to` that have another version there than at `from`. Such a version is in
+/// the log, for only what `from` sees as well can move to the page file.
+fn ids_between(from: *const Snapshot, to: *const Snapshot, io: Io, meta: Meta) Error![]const u32 {
+    const store = to.store;
+    assert(from.lsn <= to.lsn);
+    var is_free = try copy.free_pages(to, io, meta);
+    defer is_free.deinit(store.gpa);
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(store.gpa);
+    for (store.shards) |*shard| {
+        shard.lock(io);
+        defer shard.unlock(io);
+
+        try ids.ensureUnusedCapacity(store.gpa, shard.versions.newest.count());
+        var it = shard.versions.newest.keyIterator();
+        while (it.next()) |id| {
+            const found = shard.versions.find(id.*, to.lsn) orelse continue;
+            assert(found.lsn <= to.lsn);
+            if (found.lsn <= from.lsn or id.* < store_mod.page_id_first) continue;
+            // As in `Parts.next`: no page is there.
+            if (id.* >= meta.page_count or is_free.isSet(id.*)) continue;
+            ids.appendAssumeCapacity(id.*);
+        }
+    }
+    std.mem.sort(u32, ids.items, {}, std.sort.asc(u32));
+    return ids.toOwnedSlice(store.gpa);
+}
+
+fn changed_ids(tx: *Transaction) Allocator.Error![]const u32 {
     const ids = try tx.store.gpa.alloc(u32, tx.pages.count());
     var it = tx.pages.iterator();
     for (ids) |*id| {
@@ -159,7 +291,7 @@ fn changed_ids(tx: *Transaction) Allocator.Error![]u32 {
 }
 
 /// Returns false if the page is as the last commit has it.
-fn write_page(
+fn write_changed(
     tx: *Transaction,
     io: Io,
     gpa: Allocator,
@@ -167,6 +299,7 @@ fn write_page(
     id: u32,
     scratch: []u8,
 ) Error!bool {
+    assert(tx.store.writing);
     const page = tx.pages.getPtr(id).?;
     if (page.bytes.len == 0) try tx.read_image(io, id, page.at, scratch);
     const bytes: []const u8 = if (page.bytes.len == 0) scratch else page.bytes;
@@ -182,15 +315,6 @@ fn write_page(
     if (std.mem.eql(u8, base.bytes[from..], bytes[from..])) return false;
     try delta.append(gpa, out, id, base.bytes, bytes);
     return true;
-}
-
-fn meta_has_changed(tx: *Transaction, io: Io) Error!bool {
-    assert(tx.store.writing);
-    assert(tx.base == tx.store.committed);
-    const base: store_mod.Snapshot = .{ .store = tx.store, .lsn = tx.base };
-    var before = try base.read_meta(io);
-    before.note = tx.meta.note;
-    return !std.meta.eql(before, tx.meta);
 }
 
 /// See `Transaction.apply_changes`.
@@ -243,4 +367,5 @@ pub fn apply_page(tx: *Transaction, io: Io, change: *const Delta) Error!void {
 
 test {
     _ = @import("changes_test.zig"); // Contract tests live in their own files.
+    _ = @import("changes_since_test.zig");
 }

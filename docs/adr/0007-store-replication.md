@@ -110,10 +110,33 @@ there is nothing to take back. This follows from it:
 This is for a store with `Options.is_commit_synced` off. With it, a commit that the others have
 could still be lost here because the disk fails.
 
+### 6. What has changed since an older commit
+
+`Snapshot.changes_since` tells the changes between two commits that are both being read, in the form
+of section 2 and in parts, as if one transaction had made them. This is for somebody who follows a
+store at a distance: an archive from which a database can be brought back to any moment, or a copy
+that may be some seconds old. It looks now and then, and a page that a hundred commits have changed
+since is told once.
+
+- **The pages are found in the versions that are in memory** (ADR-0006 section 4). As long as
+  somebody reads the older commit, nothing newer moves to the page file, so each page that has
+  changed since still has its version there. Whoever stops reading it has to begin with a copy again.
+- **What is free in the later commit is left out.** What was free in the older one is told in whole,
+  for a copy has zeros there.
+- **`Store.close_lsn`** closes the store and says at which LSN the next `open` finds it. If that is
+  not what the follower has written down, somebody has made commits that it does not know. After a
+  crash the store comes back at the LSN of its last commit, which is the last one that the follower
+  has seen, or not.
+- The older commit keeps the log from being cut, as any long reader does. The follower decides how
+  far it may fall behind.
+
 ## How it is tested
 
 - `changes_test.zig` makes random transactions with savepoints, spilled pages, and pages that go and come
   back, and compares two stores after each of them; and it damages the bytes.
+- `changes_since_test.zig` has a copy follow a store through random commits, some steps with none and
+  some with several, while the store writes back, is closed and is opened again; and beside a thread
+  that commits.
 - `stream_test.zig` replaces stores that have gone their own way by larger and smaller ones, goes on with
   changes, and cuts streams off.
 - `store_sync_power_test.zig` has the power go off at any change of the disk. What is left must be a commit

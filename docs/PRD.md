@@ -299,7 +299,7 @@ var it = try db.scan(.{ .start = "a", .end = "z" }); while (try it.next()) |kv| 
 자기만의 자료구조(여러 모양의 B+Tree, GIN, GiST, 오버플로 체인)를 가진 소비자를 위한 층이다. 소비자는
 페이지를 id로 읽고 트랜잭션 안에서 바꾸며, 로그·버전·복구를 몰라도 된다. 형식과 순서는
 [ADR-0006](adr/0006-store.md)이 정한다. 첫 소비자는 silica다. 여러 대가 같은 페이지를 갖게 하는
-부분(`write_changes`, `apply_changes`, `write_to`, `replace_all`, `sync`)은
+부분(`write_changes`, `changes_since`, `apply_changes`, `write_to`, `replace_all`, `sync`)은
 [ADR-0007](adr/0007-store-replication.md)이 정한다.
 
 - 읽는 쪽은 여럿이고 기다리지 않는다. 시작할 때의 커밋을 끝까지 본다.
