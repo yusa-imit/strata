@@ -36,6 +36,29 @@ test "store: a commit is there after close and open, in one file" {
     try testing.expect(fixtures.is_one_file(io, tmp.dir)); // Reading needs no log.
 }
 
+test "store: opens in the current directory, and in one that was not opened to be read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/here", .{&tmp.sub_path});
+    var options = fixtures.small;
+    options.sync_policy = .fsync;
+    for ([_]Io.Dir{ Io.Dir.cwd(), tmp.dir }, [_][]const u8{ path, "there" }) |dir, name| {
+        var store: Store = undefined;
+        try store.open(io, gpa, dir, name, options);
+        var tx: Transaction = undefined;
+        try fixtures.begin(&store, io, &tx);
+        const id = try fixtures.create(&tx, io, 7);
+        try tx.commit(io);
+        store.close(io);
+
+        try store.open(io, gpa, dir, name, options);
+        defer store.close(io);
+
+        try testing.expectEqual(7, try fixtures.last(&store, io, id));
+    }
+}
+
 test "store: a reader keeps its commit while pages change and move to the page file" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

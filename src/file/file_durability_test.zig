@@ -674,6 +674,30 @@ test "lock: lock state does not disturb reads and writes through either handle" 
     try expect_length(b, 11);
 }
 
+test "sync_dir: takes the current directory, and one that was not opened to be read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const made = try create_rw(tmp.dir, "entry.bin");
+    made.close(io);
+
+    try platform.sync_dir(io, tmp.dir);
+    try platform.sync_dir(io, Io.Dir.cwd());
+    try testing.expect(platform.is_open(Io.Dir.cwd().handle));
+}
+
+test "sync_parent: opens the directory that has the name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "a/b");
+    try platform.sync_parent(io, tmp.dir, "a");
+    try platform.sync_parent(io, tmp.dir, "a/b");
+    try platform.sync_parent(io, tmp.dir, "a/b/new");
+    if (builtin.os.tag == .windows) return; // A no-op there.
+    try testing.expectError(error.InputOutput, platform.sync_parent(io, tmp.dir, "none/new"));
+}
+
 test "sync_dir: flushes a directory after creates and deletes, and reports a failed sync" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

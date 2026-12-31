@@ -51,6 +51,25 @@ fn exercise(page_size: u32) !void {
     try fx.check(&db, scratch, options.value_len_max, count, 1, true);
 }
 
+test "db: opens under the current directory, and in one that was not opened to be read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const options = fx.options(512, .fsync);
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/{s}", .{
+        &tmp.sub_path, fx.sub_path,
+    });
+    for ([_]Io.Dir{ Io.Dir.cwd(), tmp.dir }, [_][]const u8{ path, "other" }) |dir, sub_path| {
+        for ([_]bool{ true, false }) |fresh| {
+            var db = try Db.open(testing.io, testing.allocator, dir, sub_path, options);
+            defer db.close();
+
+            try testing.expectEqual(fresh, try db.get("key") == null);
+            if (fresh) try db.put("key", "value");
+        }
+    }
+}
+
 test "db: round trip, delete and reopen at 512 B" {
     try exercise(512);
 }

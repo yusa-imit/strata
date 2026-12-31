@@ -204,7 +204,9 @@ pub const Disk = struct {
             else => |other| return map(other),
         };
         const policy = self.pages.file.sync_policy;
-        if (policy != .none) platform.sync_dir(io, self.parent) catch |err| return map(err);
+        if (policy != .none) {
+            platform.sync_parent(io, self.parent, self.log_name) catch |err| return map(err);
+        }
         const log = try gpa.create(Log);
         errdefer gpa.destroy(log);
 
