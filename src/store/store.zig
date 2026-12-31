@@ -14,14 +14,14 @@
 //!
 //! Whoever commits gives the turn to the next writer before the disk has the commit, and then waits
 //! for it, so one sync does for all who commit at about the same time. The next writer goes on from
-//! there, but readers see a commit only once it is durable.
+//! there, but readers see a commit only once it is durable. A commit that is proposed waits in the
+//! same way for the word of the caller, `settle` or `take_back` (ADR-0007 section 5).
 //!
 //! Thread-safety: every public call here may come from any thread. `mutex` guards `snapshots`,
-//! `committed`, `finishing` and the turn, each shard has a lock for its pages, and no call holds
-//! one of them while it reads or writes a file. For `moving` nobody waits but those who would do
-//! the same. `committed` changes only by the one who has the turn, who
-//! may therefore read it without the mutex. A `Snapshot` or `Transaction` belongs to one thread at
-//! a time.
+//! `committed`, `proposals`, `finishing` and the turn, each shard has a lock for its pages, and no
+//! call holds one of them while it reads or writes a file. For `moving` nobody waits but those who
+//! would do the same. `committed` changes only by the one who has the turn, who may therefore read
+//! it without the mutex. A `Snapshot` or `Transaction` belongs to one thread at a time.
 //! Cancelation: a request waits until a commit, a write-back, an open or a close is over; stopped
 //! half-way, each would look like a disk that has failed (ADR-0006 section 8).
 //! Allocation: page buffers and tables from `gpa`, which must be thread-safe.
@@ -248,6 +248,11 @@ pub const Store = struct {
     /// The last commit, on which the next transaction builds. Those after `snapshots.next` are not
     /// durable yet, or whoever made them has not woken up yet.
     committed: Lsn,
+    /// What is to be said of the commits after `snapshots.next`, if they were proposed. `lost`
+    /// stays until the next one who has the turn has taken them back.
+    proposals: enum { none, open, lost },
+    /// `settle` or `take_back` was called.
+    settled: Io.Condition,
     /// Those who wait until a commit is durable. While there is one the log stays, and what has
     /// become of the commits after `snapshots.next` is not settled.
     finishing: u32,
@@ -304,6 +309,8 @@ pub const Store = struct {
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
 
+        self.take_back(io);
+        if (self.proposals == .lost) write_back.drop_lost(self, io);
         if (self.disk) |*disk| {
             write_back.finish(self, io) catch {};
             disk.close(io, self.gpa);
@@ -394,11 +401,20 @@ pub const Store = struct {
         const before = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(before);
 
-        if (self.disk) |*disk| {
-            // A sync has failed: before anything new is written, the old has to be safe.
-            if (disk.has_failed()) try write_back.repair(self, io);
-        }
+        try self.make_ready(io);
         try target.begin(io, self);
+        assert(self.writing);
+    }
+
+    /// For the one who has the turn: what it would build on is there, or may still come to be.
+    fn make_ready(self: *Store, io: Io) Error!void {
+        assert(self.writing);
+        const has_failed = if (self.on_disk()) |disk| disk.has_failed() else false;
+        // Whoever has proposed something finds out, and says so.
+        if (has_failed) self.await_settled(io, self.committed) catch {};
+        if (self.are_lost(io)) write_back.drop_lost(self, io);
+        // A sync has failed: before anything new is written, the old has to be safe.
+        if (has_failed) try write_back.repair(self, io);
         assert(self.writing);
     }
 
@@ -411,7 +427,10 @@ pub const Store = struct {
         defer _ = io.swapCancelProtection(before);
 
         const disk = self.on_disk() orelse return;
-        if (disk.has_failed()) return write_back.repair(self, io);
+        self.await_settled(io, self.committed) catch {};
+        const has_failed = disk.has_failed();
+        try self.make_ready(io);
+        if (has_failed) return; // The page file has everything.
         try write_back.advance(self, io);
         assert(!disk.failed);
     }
@@ -448,7 +467,8 @@ pub const Store = struct {
         defer disk.log_use.unlock(io);
 
         self.mutex.lockUncancelable(io);
-        const committed = self.committed;
+        // What is held is not in the log.
+        const committed = if (self.proposals == .none) self.committed else self.snapshots.next;
         self.mutex.unlock(io);
         assert(committed >= frame.lsn_first);
         assert(committed < frame.lsn_limit);
@@ -460,9 +480,89 @@ pub const Store = struct {
     fn sync_upto(self: *Store, io: Io, lsn: Lsn) Error!void {
         assert(lsn < frame.lsn_limit);
         assert(self.shards.len >= 1);
+        try self.await_settled(io, lsn);
         if (!self.options.is_commit_synced) return;
         const disk = self.on_disk() orelse return;
         return disk.sync_commits(io, lsn);
+    }
+
+    // ── Commits that others have to agree to ──
+
+    /// The proposed commits up to the one at `lsn` count: they are in the log when this returns,
+    /// and everybody sees them. Does not wait for the turn. One call at a time, `take_back`
+    /// included.
+    /// After an error no more than before counts, and `take_back` has to follow.
+    pub fn settle(self: *Store, io: Io, lsn: Lsn) Error!void {
+        assert(lsn >= frame.lsn_first);
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
+
+        if (self.on_disk()) |disk| {
+            try disk.release_held(io, self.gpa, lsn);
+            _ = write_back.note_long(self);
+        }
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        assert(self.proposals == .open);
+        assert(lsn > self.snapshots.next);
+        assert(lsn <= self.committed);
+        self.snapshots.advance(lsn);
+        if (lsn == self.committed) self.proposals = .none;
+        self.settled.broadcast(io);
+    }
+
+    /// The proposed commits that `settle` was not told of do not count, nor does any that is built
+    /// on them. Whoever waits for one finds out, and the next one who has the turn begins where the
+    /// last commit is that counts.
+    pub fn take_back(self: *Store, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        assert(self.snapshots.next <= self.committed);
+        if (self.proposals == .none) return;
+        assert(self.snapshots.next < self.committed);
+        self.proposals = .lost;
+        self.settled.broadcast(io);
+    }
+
+    /// Returns once commit `lsn` counts, which is so at once unless it was proposed. `Failed` if it
+    /// was taken back.
+    pub fn await_settled(self: *Store, io: Io, lsn: Lsn) Error!void {
+        assert(lsn >= 1);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        assert(lsn <= self.committed);
+        while (lsn > self.snapshots.next) {
+            switch (self.proposals) {
+                .none => return,
+                .open => self.settled.waitUncancelable(io, &self.mutex),
+                .lost => return error.Failed,
+            }
+        }
+    }
+
+    /// For the one who has the turn, before it proposes something on top of commit `base`: that one
+    /// was proposed too, or everybody may see it. Otherwise `take_back` would have to tell the two
+    /// apart, and whoever has made it would hear that it is lost.
+    pub fn await_unproposed(self: *Store, io: Io, base: Lsn) Error!void {
+        assert(self.writing);
+        self.mutex.lockUncancelable(io);
+        const is_needed = self.proposals == .none and self.snapshots.next < base;
+        self.mutex.unlock(io);
+        if (is_needed) try self.await_base(io, base);
+        assert(base <= self.committed);
+    }
+
+    /// For the one who has the turn: whether what it would build on was taken back.
+    fn are_lost(self: *Store, io: Io) bool {
+        assert(self.writing);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (self.proposals == .lost) assert(self.snapshots.next < self.committed);
+        return self.proposals == .lost;
     }
 
     /// The disk, or null for a store in memory. To compare `disk` itself with null may read all of
@@ -494,17 +594,18 @@ pub const Store = struct {
         if (self.finishing == 0) self.finished.signal(io);
     }
 
-    /// For the one who has the turn, after a failed sync: once all who have waited for the disk
+    /// For the one who has the turn, after a failed sync or `take_back`: once all who have waited
     /// know, the last commit is the last one that everybody may see. Returns that.
     pub fn forget_lost(self: *Store, io: Io) Lsn {
         assert(!self.handed);
-        assert(self.disk.?.failed);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        assert(self.proposals == .lost or self.disk.?.failed);
 
         while (self.finishing > 0) self.finished.waitUncancelable(io, &self.mutex);
         assert(self.snapshots.next <= self.committed);
         self.committed = self.snapshots.next; // From here on nobody has to wait for it.
+        self.proposals = .none;
         return self.committed;
     }
 
@@ -608,4 +709,5 @@ test {
     _ = @import("store_test.zig"); // Contract tests live in their own files (800-line limit).
     _ = @import("log_files_test.zig");
     _ = @import("group_test.zig");
+    _ = @import("propose_test.zig");
 }

@@ -80,6 +80,8 @@ fn init_memory(
         .scratch = scratch,
         .write_back_at = options.write_back_bytes,
         .is_log_long = false,
+        .proposals = .none,
+        .settled = .init,
         .stats = .{},
     };
     target.check_invariants();
@@ -156,6 +158,8 @@ pub fn open(
         .lock = .init,
         .log_use = .init,
         .files = .empty,
+        .held = .empty,
+        .is_behind = false,
         .page_end = pages.page_count,
     };
     const disk = &target.disk.?;

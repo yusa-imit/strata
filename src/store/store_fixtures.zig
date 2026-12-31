@@ -12,6 +12,7 @@ pub const Transaction = @import("transaction.zig").Transaction;
 pub const Store = store_mod.Store;
 pub const Snapshot = store_mod.Snapshot;
 pub const Counts = store_mod.Counts;
+pub const Lsn = store_mod.Lsn;
 pub const Note = store_mod.Note;
 pub const page_header_size = store_mod.page_header_size;
 pub const page_id_first = store_mod.page_id_first;

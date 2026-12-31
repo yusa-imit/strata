@@ -78,6 +78,36 @@ part, and the log ends before the first that is not whole.
   every commit but the last. Here it may lack several, and a crash on the way would leave the
   mixture. The caller has the changes in its own log.
 
+### 5. Commits that somebody else has to agree to
+
+On three machines a commit counts once two of them have it, which takes a round trip. If the next
+transaction could begin only then, there would be no more commits than round trips, however many
+clients there are. But most of the time the others do agree. So the next one may build on a commit
+that is only proposed:
+
+- **`Transaction.propose`** ends a transaction as `commit_start` does: it has an LSN, the turn is
+  free, and the next transaction builds on it. Readers do not see it.
+- **`Store.settle`** says that the proposed commits up to an LSN count. Readers see them, and
+  `commit_finish` of whoever has made them returns.
+- **`Store.take_back`** says that all others do not. `commit_finish` is `Failed`, and so is every
+  transaction that is built on them, whether it is through or not. The next `begin_write` starts
+  from the last commit that counts, once all who have proposed something know.
+
+**What is proposed is not in the log.** Its frames wait in memory, behind the end of the log
+(`held.zig`), with the LSNs that they will have there, and `settle` appends them. So the log has
+only commits that count, and neither recovery nor the format knows of the others: after a crash
+there is nothing to take back. This follows from it:
+
+- Whoever puts frames right into the log has to wait until nothing is held: `commit_start`, and a
+  transaction that has more changed pages than it keeps in memory.
+- A page that the cache has lost is read from the held frame, or from the log if it has got there.
+- If the log does not take what counts, the store is as after a failed sync: `begin_write` is
+  `Failed` until it is opened again. The others have a commit then that this one has not.
+- Memory holds what is proposed. The caller decides how much that may be, by how many it lets wait.
+
+This is for a store with `Options.is_commit_synced` off. With it, a commit that the others have
+could still be lost here because the disk fails.
+
 ## How it is tested
 
 - `changes_test.zig` makes random transactions with savepoints, spilled pages, and pages that go and come
@@ -88,6 +118,12 @@ part, and the log ends before the first that is not whole.
   that is not older than the last sync, with all of its pages. Leaving out the sync before a
   write-back, or writing back after a failed one, makes it fail.
 - `store_threads_test.zig` syncs in a thread of its own while three others commit.
+- `store_propose_power_test.zig` has random lives with up to six commits that wait. The word on them
+  comes for some or for none, whenever somebody would have to wait and in between, processes are
+  killed, and in the end the power goes off. Nobody ever sees one that does not count, and what is
+  left on the disk is a commit that counts.
+- `store_propose_threads_test.zig` does it with threads. The number of commits that were
+  acknowledged must be the number of changes that are there.
 
 ## Consequences
 
@@ -104,6 +140,11 @@ part, and the log ends before the first that is not whole.
 - **Rows instead of pages.** Smaller, and a follower could have other indexes. But then every kind of
   index, the catalog and each statement that changes them needs a form of its own, and a mistake in
   one makes the copies drift apart.
+- **What is proposed goes into the log at once**, and a frame that says so takes it back. It would
+  need less memory. But then a crash leaves commits in the log of which nobody knows yet whether
+  they count, so recovery could not finish before the machine has asked the others.
+- **The caller keeps the changed pages of what is proposed**, and gives them to the next transaction.
+  It would do again what the store does already for commits that are not durable yet.
 - **The caller keeps the note in a page of its own.** It works, and costs a page in the log for each
   commit, just as the meta page does. But then `replace_all` and `write_changes` would have to be
   told to leave that page alone.

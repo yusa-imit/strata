@@ -50,9 +50,16 @@ pub fn drop_unseen(store: *Store, io: Io, shard: *Shard, id: u32) void {
 /// After a commit, with the turn: notes whether the log has become long. True if whoever has made
 /// the commit has to call `if_long` afterwards.
 pub fn note_length(store: *Store) bool {
-    const disk = store.on_disk() orelse return false;
     assert(store.writing);
     assert(!store.handed);
+    return note_long(store);
+}
+
+/// As `note_length`, for whoever has put a commit into the log that was held, and has not said yet
+/// that it counts.
+pub fn note_long(store: *Store) bool {
+    const disk = store.on_disk() orelse return false;
+    assert(store.options.write_back_bytes >= 1);
     if (disk.log_length() < @atomicLoad(u64, &store.write_back_at, .monotonic)) return false;
     @atomicStore(bool, &store.is_log_long, true, .release);
     return store.options.write_back_by == .committer;
@@ -105,6 +112,7 @@ pub fn advance(store: *Store, io: Io) Error!void {
     const disk = &store.disk.?;
     assert(store.writing);
     assert(!disk.failed);
+    assert(store.proposals == .none);
     store.moving.lockUncancelable(io);
     defer store.moving.unlock(io);
 
@@ -161,6 +169,7 @@ pub fn repair(store: *Store, io: Io) Error!void {
 pub fn finish(store: *Store, io: Io) Error!void {
     const disk = &store.disk.?;
     assert(!store.handed);
+    assert(store.proposals == .none);
     store.moving.lockUncancelable(io);
     defer store.moving.unlock(io);
 
@@ -190,11 +199,12 @@ pub fn write_all(store: *Store, io: Io) Error!void {
     assert(store.versions_count(io) == 0);
 }
 
-/// Takes back the commits whose sync has failed. Everybody who made one knows, and nobody else has
-/// seen it but a transaction that failed as well.
-fn drop_lost(store: *Store, io: Io) void {
+/// Takes back the commits whose sync has failed, or that do not count. Everybody who made one
+/// knows, and nobody else has seen it but a transaction that failed as well.
+pub fn drop_lost(store: *Store, io: Io) void {
     const kept = store.forget_lost(io);
     assert(store.committed == kept);
+    if (store.on_disk()) |disk| disk.drop_held(io, store.gpa, kept + 1);
     for (store.shards) |*shard| {
         shard.lock(io);
         defer shard.unlock(io);
