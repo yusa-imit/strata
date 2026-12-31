@@ -43,6 +43,8 @@ All notable changes to this project are documented in this file. The format foll
   kept a copy of each page for each of them until the end.
 
 ### Removed
+- `strata.lsm`, which was a name without code. There will be one engine, the B+Tree: neither silica nor
+  zoltraak needs a second one.
 - `strata.snapshot`, which was a name without code. `store.Snapshot.write_to` writes a commit into a
   stream and `copy_to` into a file, and a backup of a `kv.Db` is a scan.
 
