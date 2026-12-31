@@ -82,11 +82,7 @@ pub const Meta = struct {
         assert(page.len <= header.page_size_max);
         if (header.peek(page).page_type != .store_meta) return error.Corrupted;
         assert(offset_end <= page.len);
-        // Each transaction reads this page twice. The compiler makes a few instructions of a loop
-        // that looks at all bytes, and many of one that ends at the first byte that is not zero.
-        var rest: u8 = 0;
-        for (page[offset_end..]) |byte| rest |= byte;
-        if (rest != 0) return error.Corrupted;
+        if (!is_zeros(page[offset_end..])) return error.Corrupted;
         return .of(
             std.mem.readInt(u32, page[offset_page_count..][0..4], .little),
             std.mem.readInt(u32, page[offset_free_head..][0..4], .little),
@@ -95,6 +91,36 @@ pub const Meta = struct {
         );
     }
 };
+
+/// Each transaction reads page 1 twice, so this must not take a step for each byte. The compiler
+/// makes vectors of such a loop in some builds only.
+fn is_zeros(bytes: []const u8) bool {
+    assert(bytes.len <= header.page_size_max);
+    const width = 32;
+    var seen: @Vector(width, u8) = @splat(0);
+    var start: usize = 0;
+    while (start + width <= bytes.len) : (start += width) {
+        const part: @Vector(width, u8) = bytes[start..][0..width].*;
+        seen |= part;
+    }
+    assert(bytes.len - start < width);
+    var rest = @reduce(.Or, seen);
+    for (bytes[start..]) |byte| rest |= byte;
+    return rest == 0;
+}
+
+test "meta: a byte that is not zero is seen wherever it is" {
+    var bytes: [100]u8 = @splat(0);
+    for (0..bytes.len + 1) |length| {
+        try std.testing.expect(is_zeros(bytes[0..length]));
+        for (0..length) |place| {
+            bytes[place] = 1;
+            defer bytes[place] = 0;
+            try std.testing.expect(!is_zeros(bytes[0..length]));
+            try std.testing.expect(is_zeros(bytes[0..place]));
+        }
+    }
+}
 
 test "meta: what was written is read, and nothing else" {
     var page: [512]u8 = @splat(0);
