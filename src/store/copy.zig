@@ -31,7 +31,7 @@ const Lsn = frame.Lsn;
 const Error = errors.Error;
 const Meta = meta_page.Meta;
 const map = errors.map;
-const FreeSet = std.bit_set.DynamicBitSetUnmanaged;
+pub const FreeSet = std.bit_set.DynamicBitSetUnmanaged;
 
 /// How far after the snapshot the next log of a copy begins at least, and at most twice as far: a
 /// petabyte, and still a store can be the copy of a copy two thousand times.

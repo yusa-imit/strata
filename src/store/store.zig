@@ -34,6 +34,7 @@ const file = @import("../file/file.zig");
 const header = @import("../page/header.zig");
 const frame = @import("../wal/frame.zig");
 const segment = @import("../wal/segment.zig");
+const changes = @import("changes.zig");
 const copy = @import("copy.zig");
 const disk_mod = @import("disk.zig");
 const errors = @import("errors.zig");
@@ -206,6 +207,16 @@ pub const Snapshot = struct {
         return stream.write(self, io, out);
     }
 
+    /// What makes this commit out of the older one `from`, in parts for `Transaction.apply_changes`
+    /// of a store that is as `from`, all in one transaction. Only the note is not in it. Both must
+    /// be read until `Parts.deinit`, and `from` has to be from before this one: what has changed
+    /// since is found in the log, which holds it as long as somebody reads the commit before.
+    pub fn changes_since(self: *const Snapshot, io: Io, from: *const Snapshot) Error!changes.Parts {
+        assert(self.store == from.store);
+        assert(from.lsn <= self.lsn);
+        return .init_between(from, self, io);
+    }
+
     /// True while `Store.begin_read` would give no later commit.
     pub fn is_newest(self: *const Snapshot, io: Io) bool {
         const store = self.store;
@@ -303,6 +314,15 @@ pub const Store = struct {
     /// Nobody may be reading or writing. When the disk refuses, the log stays, and the next `open`
     /// takes it from there: no commit is lost.
     pub fn close(self: *Store, io: Io) void {
+        assert(self.shards.len >= 1);
+        assert(self.committed < frame.lsn_limit);
+        _ = self.close_lsn(io);
+    }
+
+    /// As `close`, and returns the `lsn` of the first snapshot after the next `open`, if nobody
+    /// opens the store before and commits something. For whoever keeps the changes since a commit
+    /// and has to know whether there are others.
+    pub fn close_lsn(self: *Store, io: Io) Lsn {
         assert(!self.writing);
         assert(self.finishing == 0);
         assert(self.snapshots.oldest() == null);
@@ -311,11 +331,15 @@ pub const Store = struct {
 
         self.take_back(io);
         if (self.proposals == .lost) write_back.drop_lost(self, io);
+        var lsn = self.committed;
         if (self.disk) |*disk| {
             write_back.finish(self, io) catch {};
+            if (disk.log == null) lsn = disk.pages.log_start_lsn - 1;
             disk.close(io, self.gpa);
         }
         self.deinit_memory();
+        assert(lsn < frame.lsn_limit);
+        return lsn;
     }
 
     /// Frees what is in memory.
