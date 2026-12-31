@@ -368,7 +368,6 @@ pub const Segment = struct {
         const handle: file.File = .{
             .handle = raw,
             .sync_policy = options.sync_policy,
-            .direct = false,
         };
         errdefer handle.close(io);
 
@@ -397,7 +396,6 @@ pub const Segment = struct {
             .mode = .read_write,
             .create = false,
             .truncate = false,
-            .direct = false,
             .lock = .none,
             .sync_policy = options.sync_policy,
         });

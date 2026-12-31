@@ -149,9 +149,8 @@ pub const LogFiles = struct {
         assert(index >= 1);
         var name: [segment.name_size]u8 = @splat(0);
         segment.format_name(index, &name);
-        const handle = try file.File.open(io, dir, &name, .{ .mode = .read_only });
-        assert(!handle.direct);
-        return handle;
+        assert(std.mem.findScalar(u8, &name, 0) == null);
+        return file.File.open(io, dir, &name, .{ .mode = .read_only });
     }
 
     fn find(self: *LogFiles, first_lsn: Lsn) ?*Slot {

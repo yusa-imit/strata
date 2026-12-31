@@ -25,13 +25,12 @@ pub fn pattern(buf: []u8, seed: u32) void {
 pub fn create_rw(dir: Io.Dir, sub_path: []const u8) !File {
     assert(sub_path.len > 0);
     const f = try File.open(std.testing.io, dir, sub_path, .{ .create = true });
-    assert(!f.direct);
+    assert(f.sync_policy == .fdatasync); // The default
     return f;
 }
 
 /// Fails the calling test unless `f.length` is exactly `expected`.
 pub fn expect_length(f: File, expected: u64) !void {
     assert(expected <= file_mod.offset_max);
-    assert(!f.direct);
     try std.testing.expectEqual(expected, try f.length(std.testing.io));
 }

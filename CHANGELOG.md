@@ -49,6 +49,9 @@ All notable changes to this project are documented in this file. The format foll
   zoltraak needs a second one.
 - `strata.snapshot`, which was a name without code. `store.Snapshot.write_to` writes a commit into a
   stream and `copy_to` into a file, and a backup of a `kv.Db` is a scan.
+- `codec.xxhash`, `file.OpenOptions.direct` and `file.File.direct`. Nothing used them: `direct = true` was
+  always an error, and `std.hash.XxHash64` is there for whoever wants that hash. The errors
+  `UnsupportedDirectIo` and `PageSizeUnaligned` of `File.open` are gone with them.
 
 ### Fixed
 - A `store.Transaction` failed with `InputOutput` when its log had about as many segments as a

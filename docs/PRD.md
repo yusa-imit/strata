@@ -19,7 +19,7 @@ strata는 silica의 스토리지 엔진에서 범용 부분을 **추출**해 독
 2. **페이지 계층**: 페이지 포맷(체크섬, 타입, 버전), 페이지 매니저, 프리리스트, 버퍼 풀(CLOCK/LRU, pin/unpin)
 3. **인덱스 구조**: 페이지 기반 B+Tree(가변 키, 오버플로 페이지, 범위 커서)
 4. **KV 엔진**: `Db.open/get/put/delete/scan`, WriteBatch, TTL(선택) — RocksDB/LMDB 포지션
-5. **플랫폼 파일 I/O 추상화**: fsync/fdatasync/F_FULLFSYNC, O_DIRECT, mmap, preallocate, 파일 락, 플랫폼별 차이 격리
+5. **플랫폼 파일 I/O 추상화**: fsync/fdatasync/F_FULLFSYNC, preallocate, 파일 락, 플랫폼별 차이 격리
 6. **제로 의존성**: Zig std만 사용. 압축(LZ4/zstd)은 선택 기능(Phase 5)
 
 ## 3. 비목표 (Non-Goals)
@@ -27,6 +27,7 @@ strata는 silica의 스토리지 엔진에서 범용 부분을 **추출**해 독
 - SQL, 스키마, 쿼리 플래닝 — silica 몫
 - 분산 복제 — synod 몫 (strata는 로컬 내구성만)
 - 네트워크 — 없음
+- `O_DIRECT`, mmap, xxhash64 — 쓰는 곳이 없다. 페이지는 버퍼 풀이 담고, 체크섬은 CRC32C다 (2026-12-31)
 - LSM 트리 — 둘째 엔진은 엔진 하나만큼의 일이고, silica도 zoltraak도 필요로 하지 않는다 (2026-12-31)
 - 스냅샷 포맷과 KV의 `Snapshot` 읽기 — `store`의 `copy_to`와 `write_to`가 이미 한 커밋을 파일이나 스트림에 쓰고, KV의 백업은 `scan`으로 충분하다 (2026-12-31)
 
@@ -46,20 +47,20 @@ strata는 silica의 스토리지 엔진에서 범용 부분을 **추출**해 독
 ├──────────────────────────────────────────────────┤
 │ page: Header · PageManager · Freelist             │
 ├──────────────────────────────────────────────────┤
-│ file: File(fsync policy) · Mmap · Lock · Prealloc │
+│ file: File(fsync policy) · Lock · Prealloc        │
 ├──────────────────────────────────────────────────┤
-│ codec: varint · fixed · crc32c · xxhash64         │
+│ codec: varint · fixed · crc32c                    │
 └──────────────────────────────────────────────────┘
 ```
 
 ### 4.1 `codec`
-- `varint` (LEB128 u64/i64 zigzag), `fixed` (LE u16/u32/u64), `crc32c` (SSE4.2/ARMv8 CRC 하드웨어 가속 + 소프트웨어 폴백), `xxhash64`
+- `varint` (LEB128 u64/i64 zigzag), `fixed` (LE u16/u32/u64), `crc32c` (SSE4.2/ARMv8 CRC 하드웨어 가속 + 소프트웨어 폴백)
 
 ### 4.2 `file`
 
 - 모든 파일 I/O는 `std.Io` 위에 선다: 경로 문자열 대신 `Io.Dir` + `sub_path`, 핸들은 `Io.File`.
   strata는 라이브러리이므로 `Io`를 **만들지 않는다** — 바이너리가 `main(init)`의 `init.io`를 주입한다 (ADR-0001).
-- `io: Io`는 수신자 바로 다음 인자. 수신자가 없는 생성 함수(`open`, `map`)는 `io`가 **첫 인자**
+- `io: Io`는 수신자 바로 다음 인자. 수신자가 없는 생성 함수(`open`)는 `io`가 **첫 인자**
   (std의 `Io.Dir.openFileAbsolute(io, path, opts)`와 같은 모양). `gpa`는 `io` 뒤에 온다.
 - `File`은 `io`를 필드로 캐시하지 **않는다** — 호출마다 받는 리프 값 타입이다 (std의 `Io.File`과 동형).
 - 플랫폼 분기(`builtin.os.tag`)는 `file/`에만 존재한다.
@@ -73,12 +74,11 @@ pub const OpenOptions = struct {
     mode: Mode = .read_write,              // = Io.Dir.OpenFileOptions.Mode (0.16 has no Io.File.Mode)
     create: bool = false,
     truncate: bool = false,
-    direct: bool = false,                  // O_DIRECT / F_NOCACHE
     lock: Io.File.Lock = .none,            // none · shared · exclusive
     sync_policy: SyncPolicy = .fdatasync,
 };
 
-pub const OpenError = Io.File.OpenError || error{ UnsupportedDirectIo, PageSizeUnaligned };
+pub const OpenError = Io.File.OpenError || Io.File.SetLengthError;
 pub const ReadError = Io.File.ReadPositionalError || error{UnexpectedEof};
 pub const WriteError = Io.File.WritePositionalError || error{NoSpaceLeft};
 pub const SyncError = Io.File.SyncError;
@@ -87,7 +87,6 @@ pub const SyncError = Io.File.SyncError;
 pub const File = struct {
     handle: Io.File,
     sync_policy: SyncPolicy,
-    direct: bool,
 
     pub fn open(io: Io, dir: Io.Dir, sub_path: []const u8, options: OpenOptions) OpenError!File;
     pub fn close(self: File, io: Io) void;
@@ -103,16 +102,6 @@ pub const File = struct {
     pub fn length(self: File, io: Io) Io.File.LengthError!u64;
     pub fn lock(self: File, io: Io, l: Io.File.Lock) Io.File.LockError!void;  // flock / LockFileEx
     pub fn unlock(self: File, io: Io) void;
-};
-
-/// 읽기 전용 SSTable 매핑. 0.16 `std.Io`에는 매핑 슬롯이 없어 내부는 `posix.system`으로
-/// 직접 구현하지만, 시그니처는 지금부터 `io`를 받는다 — std가 슬롯을 추가해도 호출부는 그대로다.
-pub const Mmap = struct {
-    bytes: []const u8,
-
-    pub fn map(io: Io, f: File, offset: u64, len_max: usize) MapError!Mmap;
-    pub fn unmap(self: *Mmap, io: Io) void;
-    pub fn prefetch(self: Mmap, io: Io, offset: u64, len: usize) void;
 };
 ```
 
@@ -360,9 +349,9 @@ pub const Transaction = struct {
 ## 6. 마일스톤
 
 ### Phase 1 — Codec & File
-- 1A `codec/{varint,fixed,crc32c,xxhash}.zig` — 하드웨어 CRC 감지 포함
+- 1A `codec/{varint,fixed,crc32c}.zig` — 하드웨어 CRC 감지 포함
 - 1B `file/file.zig` — 플랫폼별 sync/preallocate/lock
-- 1C `file/mmap.zig`
+- 1C `file/mmap.zig` — 하지 않는다 (§3)
 - 1D 크래시 주입 테스트 하네스 `testing/crash.zig` (쓰기 도중 프로세스 kill 시뮬레이션: torn write 생성기)
 
 ### Phase 2 — Page & Cache
