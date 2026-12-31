@@ -82,7 +82,11 @@ pub const Meta = struct {
         assert(page.len <= header.page_size_max);
         if (header.peek(page).page_type != .store_meta) return error.Corrupted;
         assert(offset_end <= page.len);
-        if (!std.mem.allEqual(u8, page[offset_end..], 0)) return error.Corrupted;
+        // Each transaction reads this page twice. The compiler makes a few instructions of a loop
+        // that looks at all bytes, and many of one that ends at the first byte that is not zero.
+        var rest: u8 = 0;
+        for (page[offset_end..]) |byte| rest |= byte;
+        if (rest != 0) return error.Corrupted;
         return .of(
             std.mem.readInt(u32, page[offset_page_count..][0..4], .little),
             std.mem.readInt(u32, page[offset_free_head..][0..4], .little),
