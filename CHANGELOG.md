@@ -54,6 +54,8 @@ All notable changes to this project are documented in this file. The format foll
   `UnsupportedDirectIo` and `PageSizeUnaligned` of `File.open` are gone with them.
 
 ### Fixed
+- `strata version >> file` and the benchmarks wrote over what was in the file already. Their output
+  goes to its end now.
 - A `store.Transaction` failed with `InputOutput` when its log had about as many segments as a
   process may have open files, which is 1024 on most systems and 256 on macOS. The store kept a
   handle to each segment. Now it keeps 64, and opens the others again when somebody reads them.
