@@ -11,7 +11,8 @@
 //!   returned, never swallowed. Every other OS uses `Io.File.sync`.
 //! - `sync_dir`: `fsync(2)` of a directory handle, which makes the names created, deleted or
 //!   renamed in it durable (ADR-0003 section 2 and open question 4); a no-op on Windows, where
-//!   NTFS journals metadata and a directory handle cannot be flushed.
+//!   NTFS journals metadata and a directory handle cannot be flushed. `sync_parent` does it for the
+//!   directory that has a name.
 //! - `reserve`: best-effort block reservation (Linux `fallocate(2)` with `KEEP_SIZE`, darwin
 //!   `F_PREALLOCATE`), only for growth beyond the current length. An unsupported filesystem
 //!   or OS is not an error; running out of space is.
@@ -71,7 +72,7 @@ pub fn is_open(handle: Io.File.Handle) bool {
     comptime assert(Io.File.Handle == Io.Dir.Handle);
     if (comptime is_windows) return handle != std.os.windows.INVALID_HANDLE_VALUE;
     comptime assert(@typeInfo(Io.File.Handle).int.signedness == .signed);
-    return handle >= 0;
+    return handle >= 0 or handle == Io.Dir.cwd().handle;
 }
 
 /// `fdatasync` where the OS has it (Linux); `Io.File.sync` elsewhere.
@@ -130,9 +131,39 @@ pub fn sync_full(io: Io, handle: Io.File) Io.File.SyncError!void {
 pub fn sync_dir(io: Io, dir: Io.Dir) Io.File.SyncError!void {
     if (comptime is_windows) return;
     assert(is_open(dir.handle));
+    if (!can_sync(dir)) return sync_parent(io, dir, "./.");
     const as_file: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
     assert(as_file.handle == dir.handle);
     try as_file.sync(io);
+}
+
+/// `sync_dir` for the directory that has the last name of `sub_path`, which starts in `dir`.
+pub fn sync_parent(io: Io, dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
+    if (comptime is_windows) return;
+    assert(sub_path.len >= 1);
+    const parent = std.fs.path.dirname(sub_path) orelse return sync_dir(io, dir);
+    const opened = dir.openDir(io, parent, .{ .iterate = true }) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        else => error.InputOutput,
+    };
+    defer opened.close(io);
+    assert(can_sync(opened));
+    try sync_dir(io, opened);
+}
+
+/// The current directory has no handle of its own, and on Linux a directory that was opened without
+/// `iterate` has one that stands for its place alone. Names can be made in both, but `fsync` needs
+/// a handle that can read.
+fn can_sync(dir: Io.Dir) bool {
+    comptime assert(!is_windows);
+    assert(is_open(dir.handle));
+    if (dir.handle == Io.Dir.cwd().handle) return false;
+    if (comptime !is_linux) return true;
+    const flags = linux.fcntl(dir.handle, linux.F.GETFL, 0);
+    if (linux.errno(flags) != .SUCCESS) return true; // Let `fsync` say what is wrong.
+    const opened: linux.O = @bitCast(@as(u32, @intCast(flags)));
+    return !opened.PATH;
 }
 
 /// Reserves blocks so the file can hold `len` bytes beyond `length_now`. Never changes the

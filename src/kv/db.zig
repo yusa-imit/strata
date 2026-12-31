@@ -297,11 +297,12 @@ const State = struct {
         assert(self.pool.dirty_count == 0);
     }
 
-    /// Syncs directory names after a create, unless the policy is `.none` (ADR-0003 section 9).
-    fn sync_names(self: *const State, dir: Io.Dir) Error!void {
+    /// Makes the name `sub_path` in `dir` durable after a create, unless the policy is `.none`
+    /// (ADR-0003 section 9).
+    fn sync_name(self: *const State, dir: Io.Dir, sub_path: []const u8) Error!void {
         assert(platform.is_open(dir.handle));
         if (self.options.sync_policy == .none) return;
-        platform.sync_dir(self.io, dir) catch |err| return map(err);
+        platform.sync_parent(self.io, dir, sub_path) catch |err| return map(err);
     }
 };
 
@@ -573,7 +574,7 @@ fn open_sub(state: *State, dir: Io.Dir, sub_path: []const u8) Error!bool {
     var entries = state.sub.iterate();
     const first = entries.next(io) catch |err| return map(err);
     const empty = first == null;
-    if (empty) try state.sync_names(dir); // C1: the name of `sub_path` is durable.
+    if (empty) try state.sync_name(dir, sub_path); // C1: the name of `sub_path` is durable.
     return empty;
 }
 
@@ -596,7 +597,7 @@ fn open_files(state: *State, gpa: Allocator, fresh: bool) Error!void {
     if (!fresh and state.pm.page_count < 2) return error.Corrupted; // No root: half-created.
     if (fresh) {
         state.sub.createDir(io, wal_name, .default_dir) catch |err| return map(err);
-        try state.sync_names(state.sub); // C3: `pages.db` and `wal` are durable names.
+        try state.sync_name(state.sub, wal_name); // C3: with `pages.db`, which is beside it.
     }
     state.wal_dir = state.sub.openDir(io, wal_name, .{ .iterate = true }) catch |err| {
         return errors.map_missing(err);

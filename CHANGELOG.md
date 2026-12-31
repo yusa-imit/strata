@@ -54,6 +54,11 @@ All notable changes to this project are documented in this file. The format foll
   `UnsupportedDirectIo` and `PageSizeUnaligned` of `File.open` are gone with them.
 
 ### Fixed
+- `kv.Db.open` and `store.Store.open` ended the program when they made something new in
+  `std.Io.Dir.cwd()`, or on Linux in a directory that was opened without `iterate`: neither has a
+  handle that `fsync` takes. They open the directory once more for that now. A database whose path
+  has more than one part, such as `data/app`, gets the directory with its name synced, and not the
+  one where the path begins.
 - `strata version >> file` and the benchmarks wrote over what was in the file already. Their output
   goes to its end now.
 - A `store.Transaction` failed with `InputOutput` when its log had about as many segments as a
