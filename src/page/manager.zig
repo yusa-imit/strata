@@ -120,6 +120,22 @@ pub const PageManager = struct {
         errdefer handle.unlock(io);
 
         if (try handle.length(io) != 0) return error.AlreadyExists;
+        try create_in(target, io, handle, options, wal_lsn);
+        assert(target.wal_lsn == wal_lsn);
+        assert(target.page_count == 1);
+    }
+
+    /// `create_unfinished` in a file that the caller has opened, emptied and locked exclusively.
+    /// `close` closes it; after an error, that is for the caller.
+    pub fn create_in(
+        target: *PageManager,
+        io: Io,
+        handle: file.File,
+        options: Options,
+        wal_lsn: u64,
+    ) CreateError!void {
+        assert(header.page_size_valid(options.page_size));
+        assert(options.page_count_max >= 1);
         var scratch: [header.page_size_max]u8 = @splat(0);
         const page = scratch[0..options.page_size];
         const file_header: header.FileHeader = .{

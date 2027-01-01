@@ -76,9 +76,17 @@ The caller gets ids from 2 on, gives its pages a type of 128 or higher, and owns
 24-byte page header. The trunks are those of ADR-0002 §7. A page that is allocated gets the
 content the caller writes, whatever was there before, so a free page needs no valid content.
 
-**Creation:** page 0; page 1 and a sync; page 0 with `log_start_lsn` and a sync. A crash in between
-leaves a file that the next `open` finishes. An empty file, or one that has only zeros and is no
-longer than a page, counts as not created yet.
+**Creation:** page 0 and a sync; page 1 and a sync; page 0 with `log_start_lsn` and a sync. This
+happens in a file `NAME-new`, which is then renamed to `NAME`, and the directory is synced. So a
+store is there as a whole or not at all: after a power cut a file system may show a file with its new
+length and with whatever its sectors held before, which nobody could tell from a damaged store. The
+next `open` begins what is left of a `NAME-new` anew. Its lock keeps two processes from creating
+the same store.
+
+An empty file, or one that has only zeros and is no longer than a page, counts as not created yet. It
+is filled in its place, so that it keeps its owner and permissions, and so is a file that does not
+exist but that a symbolic link `NAME` points to. A crash there leaves a file that the next `open`
+finishes, unless the file system shows old sectors; then somebody has to empty it.
 
 ### 3. The log and its life
 
