@@ -627,7 +627,7 @@ pub const Transaction = struct {
             self.publish_page(io, self.lsn, entry.key_ptr.*, entry.value_ptr);
         }
         assert(self.resident == 0);
-        if (self.lsn > store.committed) store.stats.commits += 1;
+        if (self.lsn > store.committed) store.stats.count(.commits, 1);
         store.mutex.lockUncancelable(io);
         defer store.mutex.unlock(io);
 
