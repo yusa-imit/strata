@@ -138,7 +138,7 @@ fn move(store: *Store, io: Io) Error!void {
         try write_pages(store, io, upto);
     }
     try disk.advance(io, upto + frame.commit_point_size);
-    store.stats.write_backs += 1;
+    store.stats.count(.write_backs, 1);
 }
 
 /// Every commit is durable, and everybody may see them.
@@ -181,7 +181,7 @@ pub fn finish(store: *Store, io: Io) Error!void {
     } else return error.Failed;
     try write_all(store, io);
     try disk.retire(io, store.gpa);
-    store.stats.write_backs += 1;
+    store.stats.count(.write_backs, 1);
     @atomicStore(u64, &store.write_back_at, store.options.write_back_bytes, .monotonic);
     @atomicStore(bool, &store.is_log_long, false, .release);
     assert(!disk.failed);
@@ -238,7 +238,7 @@ fn write_pages(store: *Store, io: Io, upto: Lsn) Error!void {
     try disk.sync_pages(io);
     assert(reach(store, io) == upto); // Nobody begins to read in the past.
     for (items.items) |item| settle(store, io, item);
-    store.stats.pages_written_back += count;
+    store.stats.count(.pages_written_back, count);
 }
 
 /// Reads the commit that is to be moved, in one step with finding it: its versions stay, though

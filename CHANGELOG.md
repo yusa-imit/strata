@@ -8,6 +8,9 @@ All notable changes to this project are documented in this file. The format foll
 ## [Unreleased]
 
 ### Added
+- `store.Store.watch` tells how many commits, write-backs and reads of the cache there were since
+  `open`, and how many pages had to come from a file. Any thread may ask, for the statistics of a
+  database that is at work.
 - `store.Snapshot.changes_since` tells what makes one commit out of an older one, in the form that
   `Transaction.apply_changes` takes. For an archive of a database, or a copy that follows it: a page
   that many commits have changed is told once. `Store.close_lsn` closes a store and says where the

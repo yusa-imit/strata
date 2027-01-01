@@ -95,6 +95,39 @@ test "store: a reader keeps its commit while pages change and move to the page f
     try testing.expectEqual(null, store.stats.write_back_error);
 }
 
+test "store: tells how many pages came out of the cache" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var store: Store = undefined;
+    try store.open(io, gpa, tmp.dir, fixtures.name, fixtures.small);
+    var tx: Transaction = undefined;
+    try fixtures.begin(&store, io, &tx);
+    var ids: [20]u32 = undefined; // More than the cache has room for.
+    for (&ids, 0..) |*id, index| id.* = try fixtures.create(&tx, io, index);
+    try tx.commit(io);
+    try store.checkpoint(io);
+    const written = store.watch(io);
+    try testing.expectEqual(1, written.commits);
+    try testing.expectEqual(1, written.write_backs);
+    try testing.expect(written.pages_written_back >= ids.len);
+    store.close(io);
+
+    try store.open(io, gpa, tmp.dir, fixtures.name, fixtures.small);
+    defer store.close(io);
+
+    const before = store.watch(io);
+    try testing.expectEqual(0, before.commits);
+    try testing.expectEqual(7, try fixtures.last(&store, io, ids[7]));
+    const first = store.watch(io);
+    try testing.expectEqual(1, first.cache_misses - before.cache_misses);
+    try testing.expectEqual(0, first.cache_hits - before.cache_hits);
+    try testing.expectEqual(7, try fixtures.last(&store, io, ids[7]));
+    const second = store.watch(io);
+    try testing.expectEqual(1, second.cache_hits - before.cache_hits);
+    try testing.expectEqual(first.cache_misses, second.cache_misses);
+}
+
 test "store: a process that stops loses no commit and keeps nothing that was not one" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

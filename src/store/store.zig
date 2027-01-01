@@ -112,6 +112,28 @@ pub const Stats = struct {
     /// Why the last write-back after a commit failed; null once one has worked again. The commit is
     /// as durable as any, the log just stays longer.
     write_back_error: ?Error = null,
+
+    /// For what `Store.watch` reads meanwhile.
+    pub fn count(
+        self: *Stats,
+        comptime field: enum { commits, write_backs, pages_written_back },
+        more: u64,
+    ) void {
+        const counter = &@field(self, @tagName(field));
+        const before = @atomicRmw(u64, counter, .Add, more, .monotonic);
+        assert(before +% more >= before);
+    }
+};
+
+/// See `Store.watch`.
+pub const Watched = struct {
+    commits: u64,
+    write_backs: u64,
+    pages_written_back: u64,
+    /// Pages that a reader has found in the cache.
+    cache_hits: u64 = 0,
+    /// And those that had to come from the log or the page file.
+    cache_misses: u64 = 0,
 };
 
 /// Shards of a store, unless its cache is smaller than that.
@@ -713,6 +735,25 @@ pub const Store = struct {
         assert(self.scratch.len == self.page_size);
         const place = disk.locate(io, id, null) catch return true; // Past the end of the file.
         return disk.is_blank(io, place.pages, self.scratch);
+    }
+
+    /// What happened since `open`, for whoever watches a database. Any thread may ask, whatever the
+    /// others do.
+    pub fn watch(self: *Store, io: Io) Watched {
+        assert(self.shards.len >= 1);
+        var watched: Watched = .{
+            .commits = @atomicLoad(u64, &self.stats.commits, .monotonic),
+            .write_backs = @atomicLoad(u64, &self.stats.write_backs, .monotonic),
+            .pages_written_back = @atomicLoad(u64, &self.stats.pages_written_back, .monotonic),
+        };
+        for (self.shards) |*shard| {
+            shard.lock(io);
+            defer shard.unlock(io);
+
+            watched.cache_hits += shard.reads.hits;
+            watched.cache_misses += shard.reads.misses;
+        }
+        return watched;
     }
 
     /// Versions in the log, of all pages. For tests, while nobody writes.

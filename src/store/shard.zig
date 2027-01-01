@@ -32,6 +32,11 @@ pub const Shard = struct {
     loaded: Io.Condition,
     versions: Versions,
     frames: Frames,
+    /// Since `init`.
+    reads: Reads = .{},
+
+    /// How many pages the readers have found in the cache, and how many had to come from a file.
+    pub const Reads = struct { hits: u64 = 0, misses: u64 = 0 };
 
     pub fn init(page_size: u32, frames_max: u32) Shard {
         assert(frames_max >= 1);
@@ -86,9 +91,11 @@ pub const Shard = struct {
             const key: Key = .{ .id = id, .lsn = if (version) |found| found.lsn else 0 };
             const slot = self.frames.find(key) orelse {
                 const from = disk orelse return error.Corrupted; // Never written.
+                self.reads.misses += 1;
                 return self.load(io, gpa, from, key, if (version) |found| found.at else null);
             };
             if (self.frames.is_ready(slot)) {
+                self.reads.hits += 1;
                 self.frames.pin(slot);
                 return .{ .id = id, .bytes = self.frames.bytes_of(slot), .slot = slot };
             }
