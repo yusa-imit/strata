@@ -49,6 +49,7 @@ test {
     _ = @import("testing/btree_model_test.zig");
     _ = @import("testing/kv_model_test.zig");
     _ = @import("testing/copy_power_test.zig");
+    _ = @import("testing/create_power_test.zig");
     _ = @import("testing/kv_power_test.zig");
     _ = @import("testing/log_power_test.zig");
     _ = @import("testing/store_power_test.zig");

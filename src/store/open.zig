@@ -1,8 +1,13 @@
 //! Creating, opening and recovering a store (ADR-0006 sections 3 and 7).
 //!
 //! Creating: page 0 first, then the meta page, then page 0 again with `log_start_lsn`, a sync after
-//! each. A page file whose page 0 has no `log_start_lsn` was never finished, so it is finished now;
-//! nobody can have put anything into it.
+//! each. All of it happens in a file with a name of its own, `NAME-new`, which gets the right name
+//! last: a power cut on the way can leave anything in it, and the next `open` begins it anew.
+//!
+//! Only a file that is there already and has nothing in it is filled in its place, which keeps its
+//! owner and its permissions, and so is one that a link names. If its page 0 has no
+//! `log_start_lsn`, it was never finished, so it is finished now; nobody can have put anything into
+//! it.
 //!
 //! Recovering: page 0 names a log (`wal_lsn`), so the store was not closed. The log is read from
 //! there; each `commit` frame makes the images since its `first_lsn` the last word on their pages,
@@ -19,6 +24,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const file = @import("../file/file.zig");
+const platform = @import("../file/platform.zig");
 const header = @import("../page/header.zig");
 const manager = @import("../page/manager.zig");
 const frame = @import("../wal/frame.zig");
@@ -39,6 +45,9 @@ const Options = store_mod.Options;
 const Store = store_mod.Store;
 const PageManager = manager.PageManager;
 const map = errors.map;
+
+/// The name of a store that is not complete yet has this at its end.
+pub const new_suffix = "-new";
 
 /// Random logs begin between these: far from 0, with room for `2^62` bytes after them.
 const log_start_min: Lsn = 1 << 32;
@@ -187,10 +196,15 @@ fn open_pages(
         .page_count_max = std.math.maxInt(u32),
         .sync_policy = options.sync_policy,
     };
-    if (try peek(io, dir, name, options)) |page_size| {
-        page_options.page_size = page_size;
-        PageManager.open(target, io, dir, name, page_options) catch |err| return map(err);
-    } else PageManager.create(target, io, dir, name, page_options) catch |err| return map(err);
+    switch (try peek(io, dir, name, options)) {
+        .missing => return create_pages(target, io, dir, name, page_options, options),
+        .empty => PageManager.create(target, io, dir, name, page_options) catch |err|
+            return map(err),
+        .page_size => |page_size| {
+            page_options.page_size = page_size;
+            PageManager.open(target, io, dir, name, page_options) catch |err| return map(err);
+        },
+    }
     errdefer target.close(io);
 
     const is_new = target.page_count == 1 and target.wal_lsn == 0 and target.log_start_lsn == 0;
@@ -200,13 +214,59 @@ fn open_pages(
     assert(target.freelist_head == null or target.wal_lsn != 0 or target.page_count >= 2);
 }
 
-/// The page size of the file `name`, or null when it has to be created: it is not there, or there
-/// is nothing in it but the zeros of a creation that a crash cut short.
-fn peek(io: Io, dir: Io.Dir, name: []const u8, options: Options) Error!?u32 {
+/// Makes the page file `name`, which is not there, or nothing at all.
+fn create_pages(
+    target: *PageManager,
+    io: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    page_options: manager.Options,
+    options: Options,
+) Error!void {
+    assert(options.create);
+    assert(name.len >= 1);
+    var buffer: [log_dir.name_bytes_max]u8 = undefined;
+    const new_name = std.fmt.bufPrint(&buffer, "{s}{s}", .{ name, new_suffix }) catch {
+        return error.InputOutput;
+    };
+    const handle = file.File.open(io, dir, new_name, .{
+        .create = true,
+        .sync_policy = options.sync_policy,
+    }) catch |err| return map(err);
+    errdefer handle.close(io); // Which gives back the lock.
+
+    handle.tryLock(io, .exclusive) catch |err| return map(err);
+    // Whoever had the lock before can have given the file its name in the meantime.
+    if (dir.access(io, name, .{})) |_| return error.WouldBlock else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return error.InputOutput,
+    }
+    errdefer dir.deleteFile(io, new_name) catch {}; // The next `open` would begin it anew.
+    handle.setLength(io, 0) catch |err| return map(err);
+    PageManager.create_in(target, io, handle, page_options, 0) catch |err| return map(err);
+    try finish_creation(target, io, options);
+    dir.rename(new_name, dir, name, io) catch return error.InputOutput;
+    if (options.sync_policy != .none) {
+        platform.sync_parent(io, dir, name) catch |err| return map(err);
+    }
+    assert(target.log_start_lsn != 0);
+}
+
+const Found = union(enum) {
+    missing,
+    /// There is nothing in it but the zeros of a creation that a crash cut short.
+    empty,
+    page_size: u32,
+};
+
+/// What the file `name` is. The first two have to be created.
+fn peek(io: Io, dir: Io.Dir, name: []const u8, options: Options) Error!Found {
     assert(name.len >= 1);
     const handle = file.File.open(io, dir, name, .{ .mode = .read_write }) catch |err| {
-        if (err == error.FileNotFound and options.create) return null;
-        return map(err);
+        if (err != error.FileNotFound or !options.create) return map(err);
+        // A link to a file that is not there: the store belongs where the link points to.
+        _ = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return .missing;
+        return .empty;
     };
     defer handle.close(io);
 
@@ -217,16 +277,16 @@ fn peek(io: Io, dir: Io.Dir, name: []const u8, options: Options) Error!?u32 {
     const is_blank = length <= header.page_size_max and std.mem.allEqual(u8, &prefix, 0);
     if (is_blank) {
         if (!options.create) return error.Corrupted;
-        if (length == 0) return null;
+        if (length == 0) return .empty;
         if (!(segment.zero_from(io, handle, 0, length) catch |err| return map(err))) {
             return error.Corrupted;
         }
         handle.setLength(io, 0) catch |err| return map(err);
-        return null;
+        return .empty;
     }
     assert(length >= 1);
     if (size < prefix.len) return error.Corrupted;
-    return header.peek_page_size(&prefix) catch |err| map(err);
+    return .{ .page_size = header.peek_page_size(&prefix) catch |err| return map(err) };
 }
 
 /// The second half of the creation: the meta page, then the place of the first log.
@@ -394,4 +454,8 @@ fn read_log(
     if (!is_reached and end_lsn != from) return error.LogMissing;
     assert(end_lsn >= from);
     return end_lsn;
+}
+
+test {
+    _ = @import("create_test.zig"); // Contract tests live in their own files.
 }

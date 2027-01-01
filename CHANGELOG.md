@@ -25,6 +25,9 @@ All notable changes to this project are documented in this file. The format foll
   that it calls changes the same table.
 
 ### Changed
+- `store.Store.open` creates a store in a file `NAME-new` and gives it its name when it is complete.
+  A power cut meanwhile could leave a file that no `open` took any more (`ChecksumMismatch` or
+  `Corrupted`), on a file system that shows the new length of a file before its content.
 - Many threads that commit to a `store.Store` get far more commits than the disk has syncs. A commit
   gives the turn to the next transaction before it waits for the disk, and one sync is for all who
   wait by then. A commit is still durable when `Transaction.commit` returns, and readers see none
